@@ -391,18 +391,6 @@ class App(ctk.CTk):
                      font=ctk.CTkFont(size=11), text_color=HINT).grid(
             row=2, column=3, padx=14, sticky="w")
 
-        ctk.CTkLabel(opt, text="Стандарт breakpoints (попадает в «Сводку» и PDF)",
-                     font=ctk.CTkFont(size=12)).grid(row=3, column=0, columnspan=2,
-                                                     pady=(10, 0), sticky="w")
-        self.bp_entry = ctk.CTkEntry(opt, width=390, height=28)
-        self.bp_entry.insert(0, "EUCAST 2026 (укажите фактический)")
-        self.bp_entry.grid(row=4, column=0, columnspan=2, sticky="w")
-        self.bp_entry.bind("<FocusOut>", lambda *_: self._on_load_params_changed())
-        ctk.CTkLabel(opt, text="Без указания стандарта проценты резистентности\n"
-                               "неинтерпретируемы и несравнимы между годами.",
-                     font=ctk.CTkFont(size=11), text_color=WARN,
-                     justify="left").grid(row=4, column=2, columnspan=2, padx=14, sticky="w")
-
         self.per_clinic_var = tk.BooleanVar(master=self, value=False)
         self.per_clinic_cb = ctk.CTkCheckBox(
             opt, text="Отдельный файл на каждую клинику (режим «Все клиники»)",
@@ -557,13 +545,10 @@ class App(ctk.CTk):
     def current_basis(self) -> str:
         return self._basis_keys.get(self.basis_menu.get(), DEFAULT_BASIS)
 
-    def current_bp(self) -> str:
-        return self.bp_entry.get().strip() or "не указана"
-
     def _load_params(self) -> dict:
+        """Параметры, влияющие на загрузку файла (кэш)."""
         return dict(dedup_mode=self.current_dedup_mode(),
-                    dedup_days=self.current_dedup_days(),
-                    breakpoint_standard=self.current_bp())
+                    dedup_days=self.current_dedup_days())
 
     def _on_load_params_changed(self):
         """Дедупликация / окно / стандарт влияют на загрузку — кэш сбрасываем."""
@@ -636,7 +621,7 @@ class App(ctk.CTk):
                 if 'record_type' in data.columns else 0
             n_pat = int(data['patient_id'].nunique())
             key = (path, os.path.getmtime(path), params['dedup_mode'],
-                   params['dedup_days'], params['breakpoint_standard'])
+                params['dedup_days'])
             self._q.put(("scan", token, dict(
                 preloaded=preloaded, clinics=clinics, antibiotics=list(antibiotics),
                 counts=counts, key=key)))
@@ -684,7 +669,7 @@ class App(ctk.CTk):
         p = self._load_params()
         try:
             key = (path, os.path.getmtime(path), p['dedup_mode'],
-                   p['dedup_days'], p['breakpoint_standard'])
+                   p['dedup_days'])
         except OSError:
             return None
         return self._preloaded if key == self._cache_key else None
@@ -972,7 +957,7 @@ class App(ctk.CTk):
         self.log("Начало обработки…")
         self.log(f"Методика: знаменатель n = S+I+R; дедупликация — "
                  f"{self._dedup_labels.get(params['dedup_mode'], params['dedup_mode'])}; "
-                 f"база процентов — {basis}; стандарт — {params['breakpoint_standard']}.")
+                 f"база процентов — {basis}.")
         self.log("Порог значимости: "
                  + (f"n ≥ {min_n}." if min_n else "не применяется (0)."))
         if compare_mode:
@@ -1059,7 +1044,6 @@ class App(ctk.CTk):
         kw = _filter_kwargs(core_run_pdf_report,
                             dict(min_n=min_n,
                                  dedup_mode=params['dedup_mode'],
-                                 breakpoint_standard=params['breakpoint_standard'],
                                  preloaded=preloaded))
         core_run_pdf_report(input_path, output_path, clinic=clinic,
                             log_func=self.log, **kw)

@@ -395,7 +395,6 @@ def _compute_report_data(data, antibiotics, ab_indices, min_n=0):
         'Проб без роста': neg_samples,
         'Токсин-тестов': int(df['record_type'].isin(['toxin_pos', 'toxin_neg']).sum())
         if 'record_type' in df.columns else 0,
-        'Стандарт breakpoints': meta.get('breakpoint_standard', 'не указана'),
         'Дедупликация': DEDUP_MODES.get(meta.get('dedup_mode', ''), 'по настройке загрузки'),
     }
     report['bullets'] = _build_bullets(report)
@@ -480,8 +479,8 @@ def _build_overall(report):
     cl = report['clinics']
     if not cl.empty and len(cl) >= 2:
         parts.append("Клиники различаются по устойчивости — см. стр. 7.")
-    parts.append(f"Проценты от n = S+I+R; порог n ≥ {report['min_n']}. "
-                 f"Стандарт: {report['quality'].get('Стандарт breakpoints', 'не указан')}.")
+    parts.append(f"Проценты от n = S+I+R; порог n ≥ {report['min_n']}.  "
+                f"Интерпретация S/I/R выполнена лабораторной системой (LIS). ")
     return ' '.join(parts)
 
 
@@ -914,9 +913,10 @@ def _page_methodology(fig, report):
          'показываются раздельно.'),
         ('Что отчёт НЕ проверяет', MUTED,
          'Программа агрегирует готовые буквы S/I/R из лабораторной системы и '
-         'не перепроверяет интерпретацию МПК. Корректность букв зависит от версии '
-         f"breakpoints: {q.get('Стандарт breakpoints', 'не указана')}. Без указания "
-         'стандарта и года проценты несравнимы между периодами.'),
+         'не перепроверяет интерпретацию МПК. Корректность букв зависит от '
+         'версии breakpoints, которую использует LIS. Если в течение периода '
+         'версия менялась — проценты резистентности между месяцами могут быть '
+         'несравнимы.'),
         ('Качество исходных данных', PRIMARY,
          f"Проб без роста: {q.get('Проб без роста', 0)}; токсин-тестов (не изоляты): "
          f"{q.get('Токсин-тестов', 0)}; препаратов без определений: "

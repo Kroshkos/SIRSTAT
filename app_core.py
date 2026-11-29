@@ -870,7 +870,7 @@ def _add_derived(df):
 # --------------------------------------------------------------------------- #
 def load_data(filepath, log_func=None, for_pdf=False, *,
               dedup_mode=DEFAULT_DEDUP_MODE, dedup_days=14,
-              breakpoint_standard='не указана', titre_log_threshold=4.0):
+              titre_log_threshold=4.0):
     log = log_func or (lambda m: None)
     log("Чтение файла…")
 
@@ -1016,6 +1016,10 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
                        'Причина': 'титра нет — показатель «в диагностическом титре» '
                                   'не рассчитывается'})
 
+    raw_iso_counts = (data[data['is_positive']].groupby('organism', dropna=False).size()
+                    if not data.empty else pd.Series(dtype=int))
+    data.attrs['raw_iso_counts'] = raw_iso_counts
+
     data = mark_dedup(data, dedup_mode, dedup_days)
 
     # Проверка дубликатов имён в pairs
@@ -1063,7 +1067,6 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
             'date_info': dinfo,
             'titre_available': titre_available,
             'dedup_mode': dedup_mode, 'dedup_days': dedup_days,
-            'breakpoint_standard': breakpoint_standard,
             'basis': DEFAULT_BASIS,
             'clinic_mode': clinic_mode, 'clinic_note': clinic_note,
             'patient_key': pid_src,
@@ -1249,13 +1252,21 @@ def compute_ab_table(data, antibiotics, ab_indices, group_cols, antibiotic, *,
     cnt.loc[n >= CLSI_MIN_N, 'Статус'] = ''
     return cnt.reset_index()[out_cols]
 
+def _raw_key(k, group_cols):
+    """Нормализует ключ для поиска в raw_n: скаляр ↔ кортеж."""
+    if len(group_cols) == 1:
+        return k[0] if isinstance(k, tuple) else k
+    return k if isinstance(k, tuple) else tuple(k)
 
 def compute_ab_data(df, antibiotics, ab_indices, group_cols=None, min_n=0,
                     log_func=None, *, dedup=True, basis=DEFAULT_BASIS,
                     include_variants=False):
     group_cols = list(group_cols or ['organism'])
     min_n = parse_min_significant(min_n)
-    raw_n = df[df['is_positive']].groupby(group_cols).size() if not df.empty else pd.Series(dtype=int)
+    raw_n = (getattr(df, 'attrs', None) or {}).get('raw_iso_counts')
+    if raw_n is None:
+        raw_n = (df[df['is_positive']].groupby(group_cols, dropna=False).size()
+                 if not df.empty else pd.Series(dtype=int))
     ab_data = {}
     for ab in antibiotics:
         try:
@@ -1271,7 +1282,7 @@ def compute_ab_data(df, antibiotics, ab_indices, group_cols=None, min_n=0,
         t = t.rename(columns={f'{m}%': f'{m}_%' for m in AB_METRICS if f'{m}%' in t})
         t = t.rename(columns={'Охват%': 'Охват_%', 'НД%': 'НД_%', 'S+I%': 'S+I_%'})
         t['Изолятов до дедуп.'] = [
-            _as_int(raw_n.get(tuple(k) if len(group_cols) > 1 else k, 0))
+            _as_int(raw_n.get(_raw_key(k, group_cols), 0))
             for k in t[group_cols].itertuples(index=False, name=None)]
         ab_data[ab] = t.set_index(group_cols)
     return ab_data
@@ -2342,7 +2353,6 @@ def _build_summary(raw_data, sheet2_df):
     rows = [
         ('Файл', meta.get('file', '')),
         ('Сформировано', meta.get('loaded_at', '')),
-        ('Стандарт breakpoints', meta.get('breakpoint_standard', 'не указана')),
         ('Период', f'{dates.min():%d.%m.%Y} — {dates.max():%d.%m.%Y}' if len(dates) else 'нет дат'),
         ('Пациентов (по ИБ)', n_pid),
         ('Пациентов с ростом', pos['patient_id'].nunique()),
