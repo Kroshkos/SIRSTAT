@@ -1,69 +1,170 @@
-# ============================================================================
+# -*- coding: utf-8 -*-
+# =============================================================================
 # SIRSTAT — анализ антибиотикорезистентности и эпидемиологии посевов
 # Copyright (c) 2026 [Коршунов Константин Сергеевич / Kroshkos]
 # Все права защищены.
-#
 # Это программное обеспечение является интеллектуальной собственностью автора.
 # Использование регулируется Лицензионным соглашением SIRSTAT v1.0 (файл LICENSE).
 # Коммерческое использование ЗАПРЕЩЕНО без письменного разрешения автора.
 # По вопросам лицензирования: liot_public@mail.ru
-# ============================================================================
+# =============================================================================
+"""
+1.py — графический интерфейс SIRSTAT (исправленная версия).
 
+Что исправлено относительно исходной версии:
+  * Потокобезопасность: из фоновых потоков не вызывается ни один метод Tk
+    (включая self.after). Всё общение идёт через очередь, которую разбирает
+    главный поток (_poll_queue).
+  * Единый busy-guard: Excel и PDF не могут выполняться одновременно.
+  * Файл читается ОДИН раз; результат передаётся в run_pipeline /
+    run_clinic_comparison / run_pdf_report как preloaded.
+  * Смена исходного файла сбрасывает спецификации конструктора.
+  * Смена дедупликации / окна дней / стандарта инвалидирует кэш.
+  * Порог значимости пробрасывается и в PDF (раньше PDF жил со своими числами).
+  * Добавлены элементы подтверждённой методики: дедупликация, окно дней,
+    база процентов, стандарт breakpoints.
+  * Разрез сравнения клиник выбирается чекбоксами, а не зашит в коде.
+  * Корректные __init__ / __name__ == "__main__"; восстановлена лицензия.
+  * Кнопка «Инструкция» слева от переключателя темы (help_window.py).
+"""
+
+from __future__ import annotations
+
+import inspect
 import os
 import queue
+import subprocess
+import sys
 import threading
+import time
+import traceback
+import tkinter as tk
 from datetime import datetime
+from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
-from tkinter import filedialog
 
 from app_core import (
-    run_pipeline, run_pipeline_multi_clinic, run_clinic_comparison,
-    get_file_info, count_rows_by_clinic, load_data,
-    ALL_CLINICS_LABEL, COMPARE_CLINICS_LABEL, COMPARE_CLINICS_KEY,
+    ALL_CLINICS_LABEL,
+    COMPARE_CLINICS_LABEL,
+    COMPARE_CLINICS_KEY,
     DEFAULT_CLINIC_LABEL,
-    save_compare_preset, load_compare_preset,
+    CMP_MIN_SIGNIFICANT,
+    CLSI_MIN_N,
+    DEFAULT_MIN_SIGNIFICANT,
+    count_rows_by_clinic,
+    load_data,
+    load_compare_preset,
+    parse_min_significant,
+    run_clinic_comparison,
+    run_pipeline,
+    run_pipeline_multi_clinic,
+    save_compare_preset,
 )
+from app_core import run_pdf_report as core_run_pdf_report
 from sheet_builder import SheetBuilderDialog
 
-ctk.set_appearance_mode("dark")          # "dark", "light" или "system"
-ctk.set_default_color_theme("blue")      # blue / green / dark-blue
+# --- параметры методики: мягкий импорт (совместимость со старым ядром) --------
+try:
+    from app_core import (DEFAULT_DEDUP_MODE, DEDUP_MODES,
+                          BASIS_OPTIONS, DEFAULT_BASIS)
+except ImportError:                                    # pragma: no cover
+    DEFAULT_DEDUP_MODE = 'patient_species'
+    DEDUP_MODES = {
+        'off': 'Выключена (все изоляты)',
+        'patient_species': 'Пациент + вид (WHONET, первый изолят)',
+        'patient_species_material': 'Пациент + вид + материал',
+        'patient_species_period': 'Пациент + вид + окно N дней',
+    }
+    BASIS_OPTIONS = {'S': 'S% — только чувствительные',
+                     'SI': '(S+I)% — I по EUCAST = чувств. при увеличенной экспозиции'}
+    DEFAULT_BASIS = 'S'
+
+
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
 
 ACCENT = "#2CC98F"
+ACCENT_HOVER = "#25A878"
+BLUE = "#3B82F6"
+BLUE_HOVER = "#2F6AD0"
+VIOLET = "#8B5CF6"
+VIOLET_HOVER = "#7C3AED"
 DANGER = "#E35D4A"
+HINT = ("gray40", "gray65")
+WARN = ("#B45309", "#F59E0B")
+
+
+# --------------------------------------------------------------------------- #
+#  Совместимость сигнатур и мелкие помощники
+# --------------------------------------------------------------------------- #
+def _filter_kwargs(func, kwargs: dict) -> dict:
+    """Оставляет только те параметры, которые функция действительно принимает."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _clinics_from_data(data) -> list:
+    """Клиники в порядке встречаемости, без служебной «общей выборки»."""
+    out = []
+    if data is None or 'clinic' not in getattr(data, 'columns', []):
+        return out
+    for c in data['clinic'].dropna().astype(str).str.strip():
+        if c and c != DEFAULT_CLINIC_LABEL and c not in out:
+            out.append(c)
+    return out
 
 
 class App(ctk.CTk):
+    """Главное окно SIRSTAT."""
+
     def __init__(self):
         super().__init__()
         self.title("SIRSTAT — обработка микробиологических данных")
-        self.geometry("980x760")
-        self.minsize(860, 640)
+        self.geometry("1180x920")
+        self.minsize(1040, 780)
 
+        # ---- состояние ----
         self.input_file = ctk.StringVar()
         self.output_file = ctk.StringVar()
-        self._log_queue = queue.Queue()
-        self._processing = False
-        self._finished = threading.Event()
-        self._finished_ok = False
-        # Конструктор дополнительных листов
-        self._sheet_specs = []          # спецификации из конструктора
-        self._antibiotics_cache = []    # антибиотики последнего загруженного файла
-        # Клиники последнего загруженного файла
-        self._clinics_cache = []        # список клиник (без спецпунктов)
-        self._clinic_vars = {}          # код клиники -> BooleanVar (режим сравнения)
-        self._clinic_checkboxes = {}    # код клиники -> CTkCheckBox
-        self._scan_token = 0            # отмена устаревших фоновых сканов файла
+        self._q: queue.Queue = queue.Queue()
+        self._busy = False
+        self._scan_token = 0
+
+        self._preloaded = None          # (df_main, ab_data, data, antibiotics, ab_indices)
+        self._cache_key = None          # (path, mtime, dedup_mode, days, bp)
+        self._sheet_specs: list = []
+        self._antibiotics_cache: list = []
+        self._clinics_cache: list = []
+        self._clinic_vars: dict = {}
+        self._clinic_checkboxes: dict = {}
+        self._cmp_by_vars: dict = {}
+        self._ab_vars: dict = {}
+        self._ab_boxes: dict = {}
+        self._builder_dlg = None
+        self._prev_height = None
+        self._closing = False
+
+        self._dedup_labels = dict(DEDUP_MODES)
+        self._dedup_keys = {v: k for k, v in DEDUP_MODES.items()}
+        self._basis_labels = dict(BASIS_OPTIONS)
+        self._basis_keys = {v: k for k, v in BASIS_OPTIONS.items()}
 
         self._build_ui()
-        self.after(100, self._poll_log_queue)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(80, self._poll_queue)
 
-    # ------------------------------------------------------------------
-    # Интерфейс
-    # ------------------------------------------------------------------
+    # ------------------------------------------------------------------ #
+    #  Интерфейс
+    # ------------------------------------------------------------------ #
     def _build_ui(self):
-        # ---------- Шапка ----------
-        header = ctk.CTkFrame(self, corner_radius=0, fg_color=("gray86", "gray17"), height=74)
+        header = ctk.CTkFrame(self, corner_radius=0, height=76,
+                              fg_color=("gray86", "gray17"))
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
 
@@ -71,322 +172,579 @@ class App(ctk.CTk):
         title_box.pack(side="left", padx=24, pady=12)
         ctk.CTkLabel(title_box, text="SIRSTAT · Анализ антибиотикорезистентности",
                      font=ctk.CTkFont(size=20, weight="bold")).pack(anchor="w")
-        ctk.CTkLabel(title_box, text="Антибиотикограммы · эпидемиология · резистентность",
-                     font=ctk.CTkFont(size=12), text_color=("gray40", "gray65")).pack(anchor="w")
+        ctk.CTkLabel(title_box,
+                     text="Знаменатель процентов: n = S + I + R · «НД» вынесен в «Охват%»",
+                     font=ctk.CTkFont(size=12), text_color=HINT).pack(anchor="w")
 
         theme_box = ctk.CTkFrame(header, fg_color="transparent")
         theme_box.pack(side="right", padx=24)
-        ctk.CTkLabel(theme_box, text="Тема:", font=ctk.CTkFont(size=13)).pack(side="left", padx=(0, 8))
-        self.theme_menu = ctk.CTkOptionMenu(
-            theme_box, values=["System", "Dark", "Light"], width=110,
-            command=self._change_theme)
+        ctk.CTkLabel(theme_box, text="Тема:", font=ctk.CTkFont(size=13)).pack(
+            side="left", padx=(0, 8))
+        self.theme_menu = ctk.CTkOptionMenu(theme_box, values=["System", "Dark", "Light"],
+                                            width=110, command=self._change_theme)
         self.theme_menu.pack(side="right")
         self.theme_menu.set("Dark")
 
-        # ---------- Основная область ----------
         body = ctk.CTkFrame(self, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=18, pady=(12, 6))
 
-        # Файлы
-        files_card = ctk.CTkFrame(body)
-        files_card.pack(fill="x", pady=(0, 10))
+        self._build_files(body)
+        self._build_clinic(body)
+        self._build_options(body)
+        self._build_actions(body)
 
-        inner = ctk.CTkFrame(files_card, fg_color="transparent")
-        inner.pack(fill="x", padx=16, pady=14)
-        inner.columnconfigure(1, weight=1)
-
-        ctk.CTkLabel(inner, text="Исходный файл (Excel с результатами посевов)",
-                     font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0, columnspan=3,
-                                                                    sticky="w", pady=(0, 6))
-        self.input_entry = ctk.CTkEntry(inner, textvariable=self.input_file,
-                                        placeholder_text="Выберите .xlsx с результатами посевов…")
-        self.input_entry.grid(row=1, column=0, columnspan=2, sticky="ew", padx=(0, 8))
-        ctk.CTkButton(inner, text="Обзор…", width=110, command=self.select_input
-                      ).grid(row=1, column=2, sticky="e")
-
-        ctk.CTkLabel(inner, text="Результирующий файл",
-                     font=ctk.CTkFont(size=13, weight="bold")).grid(row=2, column=0, columnspan=3,
-                                                                    sticky="w", pady=(14, 6))
-        self.output_entry = ctk.CTkEntry(inner, textvariable=self.output_file,
-                                         placeholder_text="Куда сохранить отчёт .xlsx…")
-        self.output_entry.grid(row=3, column=0, columnspan=2, sticky="ew", padx=(0, 8))
-        ctk.CTkButton(inner, text="Сохранить как…", width=110, command=self.select_output
-                      ).grid(row=3, column=2, sticky="e")
-
-        # ---------- Клиника: выбор режима обработки ----------
-        clinic_card = ctk.CTkFrame(body)
-        clinic_card.pack(fill="x", pady=(0, 10))
-
-        cinner = ctk.CTkFrame(clinic_card, fg_color="transparent")
-        cinner.pack(fill="x", padx=16, pady=14)
-        cinner.columnconfigure(0, weight=1)
-
-        top_row = ctk.CTkFrame(cinner, fg_color="transparent")
-        top_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        top_row.columnconfigure(1, weight=1)
-        ctk.CTkLabel(top_row, text="Клиника:",
-                     font=ctk.CTkFont(size=13, weight="bold")).grid(row=0, column=0,
-                                                                    sticky="w", padx=(0, 8))
-        self.clinic_menu = ctk.CTkOptionMenu(
-            top_row, values=[ALL_CLINICS_LABEL], width=260,
-            command=self._on_clinic_mode_changed)
-        self.clinic_menu.grid(row=0, column=1, sticky="w")
-        self.clinic_menu.set(ALL_CLINICS_LABEL)
-
-        # Панель отдельного режима «Сравнение клиник» (видна только в нём)
-        self.compare_frame = ctk.CTkFrame(cinner, fg_color="transparent")
-        self.compare_frame.grid(row=1, column=0, columnspan=2, sticky="ew")
-        self.compare_frame.grid_remove()
-
-        cf_inner = ctk.CTkFrame(self.compare_frame, fg_color="transparent")
-        cf_inner.pack(fill="x")
-        cf_inner.columnconfigure(1, weight=1)
-
-        self.cmp_title_label = ctk.CTkLabel(cf_inner, text="Антибиотики для сравнения\n(ничего не отмечено = все):",
-                                            font=ctk.CTkFont(size=12), justify="left")
-        self.cmp_title_label.grid(row=0, column=0, sticky="nw", padx=(0, 8))
-        self.cmp_ab_frame = ctk.CTkFrame(cf_inner, fg_color="transparent")
-        self.cmp_ab_frame.grid(row=0, column=1, sticky="ew")
-        self.cmp_ab_frame.columnconfigure(0, weight=1)
-
-        cmp_list_row = ctk.CTkFrame(self.cmp_ab_frame, fg_color="transparent")
-        cmp_list_row.grid(row=0, column=0, sticky="ew")
-        cmp_list_row.columnconfigure(0, weight=1)
-        self.cmp_search_var = ctk.StringVar()
-        self.cmp_search_var.trace_add("write", lambda *_: self._refilter_cmp_antibiotics())
-        ctk.CTkEntry(cmp_list_row, textvariable=self.cmp_search_var, height=28,
-                     placeholder_text="Поиск антибиотика по названию…").grid(
-            row=0, column=0, sticky="ew", padx=(0, 6))
-        cmp_btns = ctk.CTkFrame(cmp_list_row, fg_color="transparent")
-        cmp_btns.grid(row=0, column=1)
-        ctk.CTkButton(cmp_btns, text="Выбрать все", width=92, height=26,
-                      fg_color="transparent", border_width=1,
-                      command=self._cmp_select_all_abs).pack(side="left", padx=(0, 4))
-        ctk.CTkButton(cmp_btns, text="Снять всё", width=92, height=26,
-                      fg_color="transparent", border_width=1,
-                      command=self._cmp_clear_abs).pack(side="left")
-
-        # Tk Listbox внутри CTk-фрейма — множественный выбор с Ctrl/Shift
-        import tkinter as tk
-        self.cmp_ab_lb = tk.Listbox(self.cmp_ab_frame, selectmode="extended",
-                                    height=6, exportselection=False,
-                                    activestyle="none", font=("Segoe UI", 11),
-                                    bg="#2b2b2b", fg="#e5e5e5",
-                                    selectbackground="#3B82F6", selectforeground="white",
-                                    highlightthickness=1, highlightbackground="#555")
-        self.cmp_ab_lb.grid(row=1, column=0, sticky="ew", pady=(6, 0))
-        self.cmp_ab_hint = ctk.CTkLabel(self.cmp_ab_frame, text="",
-                                       font=ctk.CTkFont(size=11),
-                                       text_color=("gray45", "gray65"))
-        self.cmp_ab_hint.grid(row=2, column=0, sticky="w", pady=(3, 0))
-
-        # Чекбоксы клиник (заполняются после чтения исходного файла)
-        clinic_row = ctk.CTkFrame(cf_inner, fg_color="transparent")
-        clinic_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        clinic_row.columnconfigure(1, weight=1)
-        self.cmp_clinic_title = ctk.CTkLabel(clinic_row,
-                                             text="Клиники для сравнения\n(отметьте минимум две):",
-                                             font=ctk.CTkFont(size=12), justify="left")
-        self.cmp_clinic_title.grid(row=0, column=0, sticky="nw", padx=(0, 8))
-        self.cmp_clinic_box = ctk.CTkFrame(clinic_row, fg_color="transparent")
-        self.cmp_clinic_box.grid(row=0, column=1, sticky="ew")
-        self._clinics_placeholder = ctk.CTkLabel(
-            self.cmp_clinic_box,
-            text="Клиники появятся здесь после выбора исходного файла.",
-            font=ctk.CTkFont(size=12), text_color=("gray45", "gray65"))
-        self._clinics_placeholder.grid(row=0, column=0, sticky="w")
-
-        cmp_presets_row = ctk.CTkFrame(cf_inner, fg_color="transparent")
-        cmp_presets_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        ctk.CTkButton(cmp_presets_row, text="💾 Сохранить настройки сравнения…",
-                      width=230, height=28, fg_color="transparent", border_width=1,
-                      command=self._save_compare_settings).pack(side="left", padx=(0, 6))
-        ctk.CTkButton(cmp_presets_row, text="📂 Загрузить настройки сравнения…",
-                      width=230, height=28, fg_color="transparent", border_width=1,
-                      command=self._load_compare_settings).pack(side="left")
-
-        self.cmp_info = ctk.CTkLabel(cinner, text="",
-                                     font=ctk.CTkFont(size=12),
-                                     text_color=("gray40", "gray65"), justify="left")
-        self.cmp_info.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
-
-        # Конструктор листов + опции + кнопки запуска
-        actions = ctk.CTkFrame(body, fg_color="transparent")
-        actions.pack(fill="x", pady=(0, 10))
-
-        self.builder_btn = ctk.CTkButton(actions, text="🧩 Конструктор листов…",
-                                         width=200, height=40, corner_radius=10,
-                                         fg_color="#3B82F6", hover_color="#2f6ad0",
-                                         font=ctk.CTkFont(size=14, weight="bold"),
-                                         command=self.open_sheet_builder)
-        self.builder_btn.pack(side="left", padx=4)
-
-        self.builder_info = ctk.CTkLabel(actions, text="доп. листов: 0",
-                                         font=ctk.CTkFont(size=12),
-                                         text_color=("gray40", "gray65"))
-        self.builder_info.pack(side="left", padx=(2, 10))
-
-        # Порог значимости (единый для всех режимов): число определённых
-        # ответов S+I+R, ниже которого строка/ячейка не попадает в листы.
-        thr_frame = ctk.CTkFrame(actions, fg_color="transparent")
-        thr_frame.pack(side="right", padx=8)
-        ctk.CTkLabel(thr_frame, text="Порог значимости n≥",
-                     font=ctk.CTkFont(size=13)).pack(side="left", padx=(0, 4))
-        self.min_n_entry = ctk.CTkEntry(thr_frame, width=52, height=28)
-        self.min_n_entry.insert(0, "0")
-        self.min_n_entry.pack(side="left")
-        ctk.CTkLabel(thr_frame, text="(0 = без порога)",
-                     font=ctk.CTkFont(size=11),
-                     text_color=("gray45", "gray65")).pack(side="left", padx=(4, 0))
-
-        self.styled_var = ctk.BooleanVar(value=True)
-        ctk.CTkSwitch(actions, text="Красивое оформление Excel (шапки, зебра, подсветка %)",
-                      variable=self.styled_var, font=ctk.CTkFont(size=13)
-                      ).pack(side="right", padx=6)
-
-        self.pdf_btn = ctk.CTkButton(
-            actions, text="📄 PDF-отчёт для руководителя",
-            width=220, height=40, corner_radius=10,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            fg_color="#8B5CF6", hover_color="#7C3AED",
-            command=self.run_pdf_report)
-        self.pdf_btn.pack(side="right", padx=4)
-
-        self.run_btn = ctk.CTkButton(actions, text="▶  Запустить обработку",
-                                     width=220, height=40, corner_radius=10,
-                                     font=ctk.CTkFont(size=15, weight="bold"),
-                                     fg_color=ACCENT, hover_color="#25a878",
-                                     command=self.run_processing)
-        self.run_btn.pack(side="right", padx=4)
-
-        ctk.CTkButton(actions, text="Открыть папку результата", width=170,
-                      fg_color="transparent", border_width=1,
-                      command=self.open_output_folder).pack(side="right", padx=8)
-
-        # Прогресс
         self.progress = ctk.CTkProgressBar(body, mode="indeterminate", height=8)
         self.progress.set(0)
-        self.progress.pack(fill="x", pady=(0, 10))
+        self.progress.pack(fill="x", pady=(0, 8))
 
-        # Журнал
         log_card = ctk.CTkFrame(body)
         log_card.pack(fill="both", expand=True)
-        ctk.CTkLabel(log_card, text="Журнал обработки",
-                     font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=16, pady=(10, 4))
-        self.log_area = ctk.CTkTextbox(log_card, font=ctk.CTkFont(family="Consolas", size=12),
-                                       wrap="word")
+        log_head = ctk.CTkFrame(log_card, fg_color="transparent")
+        log_head.pack(fill="x", padx=16, pady=(10, 4))
+        ctk.CTkLabel(log_head, text="Журнал обработки",
+                     font=ctk.CTkFont(size=13, weight="bold")).pack(side="left")
+        ctk.CTkButton(log_head, text="Очистить", width=90, height=24,
+                      fg_color="transparent", border_width=1,
+                      font=ctk.CTkFont(size=11),
+                      command=self._clear_log).pack(side="right")
+        self.log_area = ctk.CTkTextbox(log_card, wrap="word", height=170,
+                                       font=ctk.CTkFont(family="Consolas", size=12))
         self.log_area.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         self.log_area.configure(state="disabled")
 
-        # Строка состояния
         self.status = ctk.CTkLabel(self, text="Готово к работе", anchor="w",
-                                   font=ctk.CTkFont(size=12),
-                                   text_color=("gray40", "gray65"))
+                                   font=ctk.CTkFont(size=12), text_color=HINT)
         self.status.pack(fill="x", padx=24, pady=(0, 8))
 
-    # ------------------------------------------------------------------
-    # Слоты интерфейса
-    # ------------------------------------------------------------------
-    def _change_theme(self, choice):
-        mapping = {"System": "system", "Dark": "dark", "Light": "light"}
-        ctk.set_appearance_mode(mapping[choice])
+        # --- Инструкция: кнопка встаёт слева от переключателя темы ---
+        try:
+            from help_window import install_help_button
+            install_help_button(self)
+        except Exception as e:                          # noqa: BLE001
+            self.log(f"Инструкция недоступна: {e}")
 
+    # ------------------------------------------------------------------ #
+    def _build_files(self, body):
+        card = ctk.CTkFrame(body)
+        card.pack(fill="x", pady=(0, 8))
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=16, pady=12)
+        inner.columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(inner, text="Исходный файл (Excel с результатами посевов)",
+                     font=ctk.CTkFont(size=13, weight="bold")).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        ctk.CTkEntry(inner, textvariable=self.input_file,
+                     placeholder_text="Выберите .xls / .xlsx / .xlsm…").grid(
+            row=1, column=0, columnspan=2, sticky="ew", padx=(0, 8))
+        ctk.CTkButton(inner, text="Обзор…", width=110,
+                      command=self.select_input).grid(row=1, column=2, sticky="e")
+
+        ctk.CTkLabel(inner, text="Результирующий файл",
+                     font=ctk.CTkFont(size=13, weight="bold")).grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(12, 6))
+        ctk.CTkEntry(inner, textvariable=self.output_file,
+                     placeholder_text="Куда сохранить отчёт .xlsx…").grid(
+            row=3, column=0, columnspan=2, sticky="ew", padx=(0, 8))
+        ctk.CTkButton(inner, text="Сохранить как…", width=110,
+                      command=self.select_output).grid(row=3, column=2, sticky="e")
+
+    # ------------------------------------------------------------------ #
+    def _build_clinic(self, body):
+        card = ctk.CTkFrame(body)
+        card.pack(fill="x", pady=(0, 8))
+        cinner = ctk.CTkFrame(card, fg_color="transparent")
+        cinner.pack(fill="x", padx=16, pady=12)
+        cinner.columnconfigure(0, weight=1)
+
+        top = ctk.CTkFrame(cinner, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew")
+        ctk.CTkLabel(top, text="Клиника / режим:",
+                     font=ctk.CTkFont(size=13, weight="bold")).pack(side="left", padx=(0, 8))
+        self.clinic_menu = ctk.CTkOptionMenu(top, values=[ALL_CLINICS_LABEL], width=300,
+                                             command=self._on_clinic_mode_changed)
+        self.clinic_menu.pack(side="left")
+        self.clinic_menu.set(ALL_CLINICS_LABEL)
+        self.scan_info = ctk.CTkLabel(top, text="файл не выбран",
+                                      font=ctk.CTkFont(size=12), text_color=HINT)
+        self.scan_info.pack(side="left", padx=14)
+
+        # ---- панель режима «Сравнение клиник» (скрыта по умолчанию) ----
+        self.compare_frame = ctk.CTkFrame(cinner, fg_color="transparent")
+        self.compare_frame.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        self.compare_frame.grid_remove()
+        cf = ctk.CTkFrame(self.compare_frame, fg_color="transparent")
+        cf.pack(fill="x")
+        cf.columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(cf, text="Антибиотики\n(пусто = все):",
+                     font=ctk.CTkFont(size=12), justify="left").grid(
+            row=0, column=0, sticky="nw", padx=(0, 10))
+        ab_box = ctk.CTkFrame(cf, fg_color="transparent")
+        ab_box.grid(row=0, column=1, sticky="ew")
+        ab_box.columnconfigure(0, weight=1)
+
+        ab_top = ctk.CTkFrame(ab_box, fg_color="transparent")
+        ab_top.grid(row=0, column=0, sticky="ew")
+        ab_top.columnconfigure(0, weight=1)
+        self.cmp_search_var = ctk.StringVar()
+        self.cmp_search_var.trace_add("write", lambda *_: self._filter_antibiotics())
+        ctk.CTkEntry(ab_top, textvariable=self.cmp_search_var, height=28,
+                     placeholder_text="Поиск препарата по названию…").grid(
+            row=0, column=0, sticky="ew", padx=(0, 6))
+        ctk.CTkButton(ab_top, text="Выбрать все", width=100, height=26,
+                      fg_color="transparent", border_width=1,
+                      command=self._cmp_select_all).grid(row=0, column=1, padx=(0, 4))
+        ctk.CTkButton(ab_top, text="Снять всё", width=90, height=26,
+                      fg_color="transparent", border_width=1,
+                      command=self._cmp_clear).grid(row=0, column=2)
+
+        self.cmp_ab_frame = ctk.CTkScrollableFrame(ab_box, height=150)
+        self.cmp_ab_frame.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.cmp_ab_hint = ctk.CTkLabel(ab_box, text="Список пуст — выберите файл.",
+                                        font=ctk.CTkFont(size=11), text_color=HINT)
+        self.cmp_ab_hint.grid(row=2, column=0, sticky="w", pady=(3, 0))
+
+        ctk.CTkLabel(cf, text="Сравнивать по:",
+                     font=ctk.CTkFont(size=12)).grid(row=1, column=0, sticky="nw",
+                                                     pady=(10, 0), padx=(0, 10))
+        by_box = ctk.CTkFrame(cf, fg_color="transparent")
+        by_box.grid(row=1, column=1, sticky="w", pady=(10, 0))
+        for i, (key, label) in enumerate((("organism", "Микроорганизм"),
+                                          ("material_raw", "Материал / локализация"))):
+            var = tk.BooleanVar(master=self, value=True)
+            ctk.CTkCheckBox(by_box, text=label, variable=var,
+                            font=ctk.CTkFont(size=12),
+                            command=self._update_cmp_info).grid(
+                row=0, column=i, padx=(0, 20), sticky="w")
+            self._cmp_by_vars[key] = var
+
+        ctk.CTkLabel(cf, text="Клиники\n(отметьте ≥ 2):",
+                     font=ctk.CTkFont(size=12), justify="left").grid(
+            row=2, column=0, sticky="nw", pady=(10, 0), padx=(0, 10))
+        self.cmp_clinic_box = ctk.CTkFrame(cf, fg_color="transparent")
+        self.cmp_clinic_box.grid(row=2, column=1, sticky="ew", pady=(10, 0))
+        self._clinics_placeholder = ctk.CTkLabel(
+            self.cmp_clinic_box, text="Клиники появятся после выбора файла.",
+            font=ctk.CTkFont(size=12), text_color=HINT)
+        self._clinics_placeholder.grid(row=0, column=0, sticky="w")
+
+        presets = ctk.CTkFrame(cf, fg_color="transparent")
+        presets.grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ctk.CTkButton(presets, text="💾 Сохранить настройки сравнения…", width=250,
+                      height=28, fg_color="transparent", border_width=1,
+                      command=self._save_compare_settings).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(presets, text="📂 Загрузить настройки сравнения…", width=250,
+                      height=28, fg_color="transparent", border_width=1,
+                      command=self._load_compare_settings).pack(side="left")
+
+        self.cmp_info = ctk.CTkLabel(cinner, text="", font=ctk.CTkFont(size=12),
+                                     text_color=HINT, justify="left")
+        self.cmp_info.grid(row=2, column=0, sticky="w", pady=(8, 0))
+
+    # ------------------------------------------------------------------ #
+    def _build_options(self, body):
+        card = ctk.CTkFrame(body)
+        card.pack(fill="x", pady=(0, 8))
+        opt = ctk.CTkFrame(card, fg_color="transparent")
+        opt.pack(fill="x", padx=16, pady=12)
+
+        ctk.CTkLabel(opt, text="Порог значимости n≥",
+                     font=ctk.CTkFont(size=12)).grid(row=0, column=0, sticky="w")
+        self.min_n_entry = ctk.CTkEntry(opt, width=64, height=28)
+        self.min_n_entry.insert(0, str(DEFAULT_MIN_SIGNIFICANT))
+        self.min_n_entry.grid(row=1, column=0, sticky="w")
+        ctk.CTkLabel(opt, text="0 = без порога", font=ctk.CTkFont(size=11),
+                     text_color=HINT).grid(row=2, column=0, sticky="w")
+
+        ctk.CTkLabel(opt, text="Дедупликация изолятов",
+                     font=ctk.CTkFont(size=12)).grid(row=0, column=1, padx=14, sticky="w")
+        self.dedup_menu = ctk.CTkOptionMenu(opt, values=list(self._dedup_labels.values()),
+                                            width=310,
+                                            command=lambda *_: self._on_load_params_changed())
+        self.dedup_menu.grid(row=1, column=1, padx=14, sticky="w")
+        self.dedup_menu.set(self._dedup_labels.get(DEFAULT_DEDUP_MODE,
+                                                   list(self._dedup_labels.values())[0]))
+        ctk.CTkLabel(opt, text="применяется к антибиотикограммам",
+                     font=ctk.CTkFont(size=11), text_color=HINT).grid(
+            row=2, column=1, padx=14, sticky="w")
+
+        ctk.CTkLabel(opt, text="Окно, дней", font=ctk.CTkFont(size=12)).grid(
+            row=0, column=2, padx=6, sticky="w")
+        self.days_entry = ctk.CTkEntry(opt, width=64, height=28)
+        self.days_entry.insert(0, "14")
+        self.days_entry.grid(row=1, column=2, padx=6, sticky="w")
+        self.days_entry.bind("<FocusOut>", lambda *_: self._on_load_params_changed())
+        self.days_entry.bind("<Return>", lambda *_: self._on_load_params_changed())
+        ctk.CTkLabel(opt, text="для режима «окно N дней»",
+                     font=ctk.CTkFont(size=11), text_color=HINT).grid(
+            row=2, column=2, padx=6, sticky="w")
+
+        ctk.CTkLabel(opt, text="База процентов", font=ctk.CTkFont(size=12)).grid(
+            row=0, column=3, padx=14, sticky="w")
+        self.basis_menu = ctk.CTkOptionMenu(opt, values=list(self._basis_labels.values()),
+                                            width=380)
+        self.basis_menu.grid(row=1, column=3, padx=14, sticky="w")
+        self.basis_menu.set(self._basis_labels.get(DEFAULT_BASIS,
+                                                   list(self._basis_labels.values())[0]))
+        ctk.CTkLabel(opt, text=f"n < {CLSI_MIN_N}: процент нестабилен (CLSI M39)",
+                     font=ctk.CTkFont(size=11), text_color=HINT).grid(
+            row=2, column=3, padx=14, sticky="w")
+
+        ctk.CTkLabel(opt, text="Стандарт breakpoints (попадает в «Сводку» и PDF)",
+                     font=ctk.CTkFont(size=12)).grid(row=3, column=0, columnspan=2,
+                                                     pady=(10, 0), sticky="w")
+        self.bp_entry = ctk.CTkEntry(opt, width=390, height=28)
+        self.bp_entry.insert(0, "EUCAST 2026 (укажите фактический)")
+        self.bp_entry.grid(row=4, column=0, columnspan=2, sticky="w")
+        self.bp_entry.bind("<FocusOut>", lambda *_: self._on_load_params_changed())
+        ctk.CTkLabel(opt, text="Без указания стандарта проценты резистентности\n"
+                               "неинтерпретируемы и несравнимы между годами.",
+                     font=ctk.CTkFont(size=11), text_color=WARN,
+                     justify="left").grid(row=4, column=2, columnspan=2, padx=14, sticky="w")
+
+        self.per_clinic_var = tk.BooleanVar(master=self, value=False)
+        self.per_clinic_cb = ctk.CTkCheckBox(
+            opt, text="Отдельный файл на каждую клинику (режим «Все клиники»)",
+            variable=self.per_clinic_var, font=ctk.CTkFont(size=12))
+        self.per_clinic_cb.grid(row=5, column=0, columnspan=3, pady=(10, 0), sticky="w")
+
+    # ------------------------------------------------------------------ #
+    def _build_actions(self, body):
+        actions = ctk.CTkFrame(body, fg_color="transparent")
+        actions.pack(fill="x", pady=(0, 8))
+
+        self.builder_btn = ctk.CTkButton(actions, text="🧩 Конструктор листов…",
+                                         width=200, height=40, corner_radius=10,
+                                         fg_color=BLUE, hover_color=BLUE_HOVER,
+                                         font=ctk.CTkFont(size=14, weight="bold"),
+                                         command=self.open_sheet_builder)
+        self.builder_btn.pack(side="left", padx=4)
+        self.builder_info = ctk.CTkLabel(actions, text="доп. листов: 0",
+                                         font=ctk.CTkFont(size=12), text_color=HINT)
+        self.builder_info.pack(side="left", padx=(2, 12))
+
+        self.styled_var = tk.BooleanVar(master=self, value=True)
+        ctk.CTkSwitch(actions, text="Оформление Excel", variable=self.styled_var,
+                      font=ctk.CTkFont(size=13)).pack(side="left", padx=6)
+
+        self.run_btn = ctk.CTkButton(actions, text="▶  Запустить обработку",
+                                     width=215, height=40, corner_radius=10,
+                                     font=ctk.CTkFont(size=15, weight="bold"),
+                                     fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                     command=self.run_processing)
+        self.run_btn.pack(side="right", padx=4)
+        self.pdf_btn = ctk.CTkButton(actions, text="📄 PDF-отчёт", width=140, height=40,
+                                     corner_radius=10,
+                                     font=ctk.CTkFont(size=13, weight="bold"),
+                                     fg_color=VIOLET, hover_color=VIOLET_HOVER,
+                                     command=self.run_pdf)
+        self.pdf_btn.pack(side="right", padx=4)
+        ctk.CTkButton(actions, text="Открыть папку", width=140, height=40,
+                      fg_color="transparent", border_width=1,
+                      command=self.open_output_folder).pack(side="right", padx=8)
+
+    # ------------------------------------------------------------------ #
+    #  Очередь: единственный канал «поток → интерфейс»
+    # ------------------------------------------------------------------ #
+    def log(self, message):
+        """Безопасно из любого потока."""
+        self._q.put(("log", str(message)))
+
+    def _ui(self, fn):
+        self._q.put(("ui", fn))
+
+    def _poll_queue(self):
+        if self._closing:
+            return
+        try:
+            while True:
+                item = self._q.get_nowait()
+                kind = item[0]
+                if kind == "log":
+                    self._append_log(item[1])
+                elif kind == "ui":
+                    try:
+                        item[1]()
+                    except Exception as e:                # noqa: BLE001
+                        self._append_log(f"ОШИБКА интерфейса: {e}")
+                elif kind == "scan":
+                    self._apply_scan(item[1], item[2])
+                elif kind == "done":
+                    self._finish_task(item[1], item[2])
+        except queue.Empty:
+            pass
+        if not self._closing:
+            self.after(80, self._poll_queue)
+
+    def _append_log(self, msg: str):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        if msg.startswith("ОШИБКА") or msg.startswith("PDF: ОШИБКА"):
+            line = f"[{stamp}] ⛔ {msg}\n"
+        elif any(k in msg for k in ("✅", "завершена", "сохранён", "Готово")):
+            line = f"[{stamp}] ✅ {msg}\n"
+        elif msg.startswith("ВНИМАНИЕ"):
+            line = f"[{stamp}] ⚠ {msg}\n"
+        else:
+            line = f"[{stamp}]  {msg}\n"
+        self.log_area.configure(state="normal")
+        self.log_area.insert("end", line)
+        self.log_area.see("end")
+        self.log_area.configure(state="disabled")
+        self.status.configure(text=msg[:130])
+
+    def _clear_log(self):
+        self.log_area.configure(state="normal")
+        self.log_area.delete("1.0", "end")
+        self.log_area.configure(state="disabled")
+
+    def _set_busy(self, status_text: str):
+        self._busy = True
+        self.run_btn.configure(state="disabled", text="Обработка…", fg_color="gray45")
+        self.pdf_btn.configure(state="disabled", text="PDF…")
+        self.progress.start()
+        self.status.configure(text=status_text)
+
+    def _finish_task(self, ok: bool, status_text: str):
+        self._busy = False
+        self.progress.stop()
+        self.progress.set(0)
+        self.run_btn.configure(state="normal", text="▶  Запустить обработку",
+                               fg_color=ACCENT)
+        self.pdf_btn.configure(state="normal", text="📄 PDF-отчёт")
+        self.status.configure(text=status_text or ("Готово" if ok else "Ошибка"))
+        if not ok:
+            messagebox.showerror("Ошибка",
+                                 "При обработке произошла ошибка.\n"
+                                 "Подробности — в журнале.", parent=self)
+
+    def _run_bg(self, worker, status_text):
+        if self._busy:
+            messagebox.showinfo("Занято", "Дождитесь завершения текущей операции.",
+                                parent=self)
+            return
+        self._set_busy(status_text)
+
+        def wrap():
+            try:
+                worker()
+                self._q.put(("done", True, "Готово"))
+            except Exception as e:                        # noqa: BLE001
+                self.log(f"ОШИБКА: {e}")
+                self.log(traceback.format_exc())
+                self._q.put(("done", False, "Ошибка обработки"))
+        threading.Thread(target=wrap, daemon=True).start()
+
+    # ------------------------------------------------------------------ #
+    #  Параметры расчёта
+    # ------------------------------------------------------------------ #
+    def _change_theme(self, choice):
+        ctk.set_appearance_mode({"System": "system", "Dark": "dark",
+                                 "Light": "light"}.get(choice, "dark"))
+
+    def current_min_n(self) -> int:
+        return parse_min_significant(self.min_n_entry.get(), DEFAULT_MIN_SIGNIFICANT)
+
+    def current_dedup_mode(self) -> str:
+        return self._dedup_keys.get(self.dedup_menu.get(), DEFAULT_DEDUP_MODE)
+
+    def current_dedup_days(self) -> int:
+        try:
+            return max(1, min(int(self.days_entry.get().strip() or 14), 365))
+        except (TypeError, ValueError):
+            return 14
+
+    def current_basis(self) -> str:
+        return self._basis_keys.get(self.basis_menu.get(), DEFAULT_BASIS)
+
+    def current_bp(self) -> str:
+        return self.bp_entry.get().strip() or "не указана"
+
+    def _load_params(self) -> dict:
+        return dict(dedup_mode=self.current_dedup_mode(),
+                    dedup_days=self.current_dedup_days(),
+                    breakpoint_standard=self.current_bp())
+
+    def _on_load_params_changed(self):
+        """Дедупликация / окно / стандарт влияют на загрузку — кэш сбрасываем."""
+        if self._closing:
+            return
+        self._preloaded = None
+        self._cache_key = None
+        if self.input_file.get().strip():
+            self._start_scan()
+
+    # ------------------------------------------------------------------ #
+    #  Выбор файлов и фоновое чтение (ОДИН разбор файла)
+    # ------------------------------------------------------------------ #
     def select_input(self):
         filename = filedialog.askopenfilename(
-            title="Выберите файл с данными",
-            filetypes=[("Excel files", "*.xlsx *.xlsm *.xls"), ("All files", "*.*")])
+            parent=self, title="Выберите файл с данными",
+            filetypes=[("Excel", "*.xlsx *.xlsm *.xls"), ("Все файлы", "*.*")])
+        if not filename:
+            return
+        self.input_file.set(filename)
+        if not self.output_file.get():
+            dirname = os.path.dirname(filename)
+            name, _ = os.path.splitext(os.path.basename(filename))
+            stamp = datetime.now().strftime("%Y%m%d_%H%M")
+            self.output_file.set(os.path.join(dirname, f"{name}_обработанный_{stamp}.xlsx"))
+
+        if self._sheet_specs:
+            self.log(f"Список антибиотиков меняется — спецификации конструктора "
+                     f"сброшены ({len(self._sheet_specs)} шт.). Соберите листы заново.")
+        self._sheet_specs = []
+        self._update_builder_info()
+        self._preloaded = None
+        self._cache_key = None
+        self._antibiotics_cache = []
+        self._clinics_cache = []
+        self._populate_clinics([], {})
+        self._fill_antibiotics()
+        self._start_scan()
+
+    def select_output(self):
+        filename = filedialog.asksaveasfilename(
+            parent=self, title="Сохранить результат как", defaultextension=".xlsx",
+            filetypes=[("Excel", "*.xlsx")])
         if filename:
-            self.input_file.set(filename)
-            if not self.output_file.get():
-                dirname = os.path.dirname(filename)
-                basename = os.path.basename(filename)
-                name, _ = os.path.splitext(basename)
-                stamp = datetime.now().strftime("%Y%m%d_%H%M")
-                self.output_file.set(os.path.join(dirname, f"{name}_обработанный_{stamp}.xlsx"))
-            # фоновое определение клиник и антибиотиков — чтобы конструктор и
-            # режим «Сравнение клиник» сразу знали списки
-            self._antibiotics_cache = []
-            self._clinics_cache = []
-            self._populate_clinics([])
-            self._scan_token += 1
-            token = self._scan_token
-            threading.Thread(target=self._scan_antibiotics, args=(filename, token),
-                             daemon=True).start()
+            self.output_file.set(filename)
 
-    def _scan_antibiotics(self, path, token=None):
+    def _start_scan(self):
+        path = self.input_file.get().strip()
+        if not path or not os.path.isfile(path):
+            return
+        self._scan_token += 1
+        token = self._scan_token
+        params = self._load_params()
+        self.scan_info.configure(text="чтение файла…")
+        threading.Thread(target=self._scan_worker, args=(path, token, params),
+                         daemon=True).start()
+
+    def _scan_worker(self, path, token, params):
         try:
-            clinics, antibiotics = get_file_info(path, log_func=None)
-            if token is not None and token != self._scan_token:
-                return  # пользователь уже выбрал другой файл
-            self._antibiotics_cache = list(antibiotics)
-            self._clinics_cache = list(clinics)
-            counts = {}
-            try:
-                _, _, data, _, _ = load_data(path, log_func=None)
-                counts = count_rows_by_clinic(data)
-            except Exception:
-                pass
-            self._log_queue.put(f"Найдено клиник: {len(clinics)} "
-                                f"({', '.join(clinics) if clinics else '—'}).")
-            self._log_queue.put(f"Список антибиотиков обновлён: {len(antibiotics)} шт. "
-                                f"(для конструктора листов и сравнения клиник)")
-            # обновление виджетов — в главном потоке
-            self.after(0, lambda: self._populate_clinics(clinics, counts))
-        except Exception as e:
+            t0 = time.time()
+            kw = _filter_kwargs(load_data, params)
+            preloaded = load_data(path, log_func=None, **kw)
+            df_main, ab_data, data, antibiotics, ab_indices = preloaded
+            clinics = _clinics_from_data(data)
+            counts = count_rows_by_clinic(data)
+            n_samples = int(data['sample_id'].nunique()) if 'sample_id' in data.columns \
+                else len(data)
+            n_iso = int(data['is_positive'].sum())
+            n_neg = int(data['record_type'].eq('no_growth').sum()) \
+                if 'record_type' in data.columns else 0
+            n_pat = int(data['patient_id'].nunique())
+            key = (path, os.path.getmtime(path), params['dedup_mode'],
+                   params['dedup_days'], params['breakpoint_standard'])
+            self._q.put(("scan", token, dict(
+                preloaded=preloaded, clinics=clinics, antibiotics=list(antibiotics),
+                counts=counts, key=key)))
+            self.log(f"Файл прочитан за {time.time() - t0:.1f} с: проб {n_samples}, "
+                     f"изолятов {n_iso}, без роста {n_neg}, пациентов {n_pat}, "
+                     f"антибиотиков {len(antibiotics)}, клиник {len(clinics)}.")
+            untested = (getattr(data, 'attrs', {}) or {}).get('untested')
+            if untested is not None and len(untested):
+                self.log(f"Препаратов без определений: {len(untested)} — "
+                         f"лист «Не тестировались».")
+        except Exception as e:                            # noqa: BLE001
+            self._q.put(("scan", token, dict(error=f"{type(e).__name__}: {e}")))
+            self.log(f"ОШИБКА чтения файла: {type(e).__name__}: {e}")
+            for line in traceback.format_exc().strip().splitlines():
+                self.log("    " + line)
+
+    def _apply_scan(self, token, payload):
+        if token != self._scan_token or self._closing:
+            return
+        if payload.get("error"):
+            self._preloaded = None
+            self._cache_key = None
             self._antibiotics_cache = []
             self._clinics_cache = []
-            self._log_queue.put(f"Не удалось заранее прочитать файл: {e}")
+            self._populate_clinics([], {})
+            self._fill_antibiotics()
+            self.scan_info.configure(text="файл не прочитан")
+            messagebox.showerror("Не удалось прочитать файл", payload["error"],
+                                 parent=self)
+            return
+        self._preloaded = payload["preloaded"]
+        self._cache_key = payload["key"]
+        self._antibiotics_cache = payload["antibiotics"]
+        self._clinics_cache = payload["clinics"]
+        self._populate_clinics(payload["clinics"], payload["counts"])
+        self._fill_antibiotics()
+        self.scan_info.configure(
+            text=f"клиник: {len(payload['clinics'])} · "
+                 f"антибиотиков: {len(payload['antibiotics'])}")
 
-    # ------------------------------------------------------------------
-    # Режим «Сравнение клиник» (отдельный режим работы)
-    # ------------------------------------------------------------------
+    def _preloaded_for_run(self):
+        path = self.input_file.get().strip()
+        if not path or self._preloaded is None or self._cache_key is None:
+            return None
+        p = self._load_params()
+        try:
+            key = (path, os.path.getmtime(path), p['dedup_mode'],
+                   p['dedup_days'], p['breakpoint_standard'])
+        except OSError:
+            return None
+        return self._preloaded if key == self._cache_key else None
+
+    # ------------------------------------------------------------------ #
+    #  Клиники и режим сравнения
+    # ------------------------------------------------------------------ #
     def _is_compare_mode(self):
         return self.clinic_menu.get() == COMPARE_CLINICS_LABEL
 
     def _on_clinic_mode_changed(self, choice):
-        """Переключение видимости панели сравнения + подсказки о режиме."""
         compare = choice == COMPARE_CLINICS_LABEL
         if compare:
             self.compare_frame.grid()
             self.builder_btn.configure(state="disabled")
-            self.builder_info.configure(
-                text="режим «Сравнение клиник»: базовые листы не создаются")
+            self.builder_info.configure(text="режим сравнения: листы 1–3 не создаются")
+            self.per_clinic_cb.configure(state="disabled")
+            self.per_clinic_var.set(False)
+            if self._prev_height is None:
+                self._prev_height = self.winfo_height()
+                if self.winfo_height() < 1120:
+                    self.geometry(f"{max(self.winfo_width(), 1180)}x1120")
         else:
             self.compare_frame.grid_remove()
             self.builder_btn.configure(state="normal")
-            n = len(self._sheet_specs)
-            self.builder_info.configure(text=f"доп. листов: {n}")
+            self.per_clinic_cb.configure(state="normal")
+            self._update_builder_info()
+            if self._prev_height:
+                self.geometry(f"{self.winfo_width()}x{self._prev_height}")
+                self._prev_height = None
         self._update_cmp_info()
 
     def _populate_clinics(self, clinics, counts=None):
-        """Меню режимов + чекбоксы клиник из исходного файла (все отмечены)."""
-        # обновляем выпадающий список режимов: Все клиники | клиники | Сравнение
-        menu_values = [ALL_CLINICS_LABEL] + list(clinics) + [COMPARE_CLINICS_LABEL]
-        self.clinic_menu.configure(values=menu_values)
-        cur = self.clinic_menu.get()
-        if cur not in menu_values:  # клиника из прежнего файла исчезла — сброс
+        values = [ALL_CLINICS_LABEL] + list(clinics) + [COMPARE_CLINICS_LABEL]
+        self.clinic_menu.configure(values=values)
+        if self.clinic_menu.get() not in values:
             self.clinic_menu.set(ALL_CLINICS_LABEL)
             self._on_clinic_mode_changed(ALL_CLINICS_LABEL)
 
         for cb in self._clinic_checkboxes.values():
-            cb.destroy()
-        self._clinic_vars.clear()
+            try:
+                cb.destroy()
+            except Exception:                             # noqa: BLE001
+                pass
         self._clinic_checkboxes.clear()
+        self._clinic_vars.clear()
+
         if not clinics:
             self._clinics_placeholder.grid(row=0, column=0, sticky="w")
             self._update_cmp_info()
             return
         self._clinics_placeholder.grid_forget()
         counts = counts or {}
-        import tkinter as tk
         for i, cl in enumerate(clinics):
             var = tk.BooleanVar(master=self, value=True)
             n = counts.get(cl)
-            label = f"{cl} ({n} посевов)" if n else cl
+            label = f"{cl} ({n} проб)" if n else cl
             cb = ctk.CTkCheckBox(self.cmp_clinic_box, text=label, variable=var,
-                                 font=ctk.CTkFont(size=13),
-                                 command=self._update_cmp_info)
-            cb.grid(row=0, column=i, padx=(0, 18), pady=2)
+                                 font=ctk.CTkFont(size=13), command=self._update_cmp_info)
+            cb.grid(row=i // 3, column=i % 3, padx=(0, 18), pady=2, sticky="w")
             self._clinic_vars[cl] = var
             self._clinic_checkboxes[cl] = cb
         self._update_cmp_info()
@@ -394,167 +752,196 @@ class App(ctk.CTk):
     def selected_clinics(self):
         return [cl for cl, v in self._clinic_vars.items() if v.get()]
 
-    def selected_compare_antibiotics(self):
-        sel = []
-        for i in self.cmp_ab_lb.curselection():
-            try:
-                sel.append(self.cmp_ab_lb.get(i))
-            except Exception:
-                pass
-        return sel
-
-    def _refilter_cmp_antibiotics(self):
-        """Фильтрация списка антибиотиков по строке поиска (выбор сохраняется)."""
+    # ---- список антибиотиков для сравнения ----
+    def _fill_antibiotics(self):
         chosen = set(self.selected_compare_antibiotics())
-        query = self.cmp_search_var.get().strip().lower()
-        self.cmp_ab_lb.delete(0, "end")
-        shown = 0
+        for w in self.cmp_ab_frame.winfo_children():
+            try:
+                w.destroy()
+            except Exception:                             # noqa: BLE001
+                pass
+        self._ab_vars.clear()
+        self._ab_boxes.clear()
         for ab in self._antibiotics_cache:
-            if query and query not in ab.lower():
-                continue
-            self.cmp_ab_lb.insert("end", ab)
-            if ab in chosen:
-                self.cmp_ab_lb.selection_set(shown)
-            shown += 1
+            var = tk.BooleanVar(master=self, value=ab in chosen)
+            cb = ctk.CTkCheckBox(self.cmp_ab_frame, text=ab, variable=var,
+                                 font=ctk.CTkFont(size=12),
+                                 command=self._update_cmp_info)
+            self._ab_vars[ab] = var
+            self._ab_boxes[ab] = cb
+        self._filter_antibiotics()
+
+    def _filter_antibiotics(self):
+        q = self.cmp_search_var.get().strip().lower()
+        for ab, cb in self._ab_boxes.items():
+            if not q or q in ab.lower():
+                cb.pack(anchor="w", padx=6, pady=1)
+            else:
+                cb.pack_forget()
         self._update_cmp_info()
 
-    def _cmp_select_all_abs(self):
-        query = self.cmp_search_var.get().strip().lower()
-        self.cmp_ab_lb.select_clear(0, "end")
-        for i, ab in enumerate(self.cmp_ab_lb.get(0, "end")):
-            if not query or query in ab.lower():
-                self.cmp_ab_lb.selection_set(i)
+    def _visible_antibiotics(self):
+        q = self.cmp_search_var.get().strip().lower()
+        return [ab for ab in self._antibiotics_cache if not q or q in ab.lower()]
+
+    def _cmp_select_all(self):
+        for ab in self._visible_antibiotics():
+            self._ab_vars[ab].set(True)
         self._update_cmp_info()
 
-    def _cmp_clear_abs(self):
-        self.cmp_ab_lb.select_clear(0, "end")
+    def _cmp_clear(self):
+        for ab in self._visible_antibiotics():
+            self._ab_vars[ab].set(False)
         self._update_cmp_info()
+
+    def selected_compare_antibiotics(self):
+        return [ab for ab, v in self._ab_vars.items() if v.get()]
+
+    def selected_compare_by(self):
+        return [k for k, v in self._cmp_by_vars.items() if v.get()] or ["organism"]
 
     def _update_cmp_info(self):
+        n_sel = len(self.selected_compare_antibiotics())
+        n_all = len(self._antibiotics_cache)
+        if n_sel:
+            self.cmp_ab_hint.configure(text=f"Выбрано антибиотиков: {n_sel} из {n_all}.")
+        elif n_all:
+            self.cmp_ab_hint.configure(
+                text=f"Ничего не отмечено — сравниваются ВСЕ препараты ({n_all}).")
+        else:
+            self.cmp_ab_hint.configure(text="Список пуст — выберите исходный файл.")
+
         if not self._is_compare_mode():
             self.cmp_info.configure(text="")
             return
-        n_abs = len(self.selected_compare_antibiotics())
-        total_abs = len(self._antibiotics_cache)
-        abs_txt = (f"антибиотики: все ({total_abs})" if n_abs == 0
-                   else f"антибиотики: выбрано {n_abs} из {total_abs}")
+        abs_txt = (f"антибиотики: все ({n_all})" if n_sel == 0
+                   else f"антибиотики: {n_sel} из {n_all}")
         cl = self.selected_clinics()
         cl_txt = f"клиники: {', '.join(cl) if cl else 'не отмечены'}"
-        warn = ""
-        if self._clinics_cache and len(cl) < 2:
-            warn = "  ⚠️ отметьте минимум две клиники"
-        self.cmp_info.configure(text=f"ℹ️ {abs_txt};  {cl_txt}{warn}")
+        by_txt = "разрез: " + " × ".join(
+            "микроорганизм" if k == "organism" else "материал"
+            for k in self.selected_compare_by())
+        warn = "   ⚠ отметьте минимум две клиники" \
+            if self._clinics_cache and len(cl) < 2 else ""
+        self.cmp_info.configure(text=f"ℹ {abs_txt};  {cl_txt};  {by_txt}{warn}")
 
-    def current_min_n(self):
-        """Порог значимости со главного окна (0 = без порога)."""
-        from app_core import parse_min_significant
-        return parse_min_significant(self.min_n_entry.get())
-
+    # ---- пресеты сравнения ----
     def _build_compare_spec(self):
-        """Спецификация листа для отдельного режима «Сравнение клиник»."""
         return {
             "name": "Сравнение клиник",
             "mode": COMPARE_CLINICS_KEY,
             "clinics": self.selected_clinics(),
             "antibiotics": self.selected_compare_antibiotics(),
-            "compare_by": ["organism", "material_raw"],
+            "compare_by": self.selected_compare_by(),
             "filter": "positive_only",
             "min_n": self.current_min_n(),
+            "basis": self.current_basis(),
+            "dedup": self.current_dedup_mode(),
         }
 
     def _save_compare_settings(self):
         path = filedialog.asksaveasfilename(
-            title="Сохранить настройки сравнения",
-            defaultextension=".json",
-            filetypes=[("JSON", "*.json")])
+            parent=self, title="Сохранить настройки сравнения",
+            defaultextension=".json", filetypes=[("JSON", "*.json")])
         if not path:
             return
         try:
             save_compare_preset(self._build_compare_spec(), path)
             self.log(f"Настройки сравнения сохранены: {path}")
-        except Exception as e:
+        except Exception as e:                            # noqa: BLE001
             self._error(f"Не удалось сохранить настройки: {e}")
 
     def _load_compare_settings(self):
-        path = filedialog.askopenfilename(
-            title="Загрузить настройки сравнения",
-            filetypes=[("JSON", "*.json")])
+        path = filedialog.askopenfilename(parent=self,
+                                          title="Загрузить настройки сравнения",
+                                          filetypes=[("JSON", "*.json")])
         if not path:
             return
         try:
             spec = load_compare_preset(path)
-        except Exception as e:
+        except Exception as e:                            # noqa: BLE001
             self._error(f"Не удалось загрузить настройки: {e}")
             return
-        # антибиотики: отметить в списке только сохранённые (если они есть в файле)
         wanted = set(spec.get("antibiotics") or [])
-        self.cmp_ab_lb.select_clear(0, "end")
-        if wanted:
-            for i, ab in enumerate(self.cmp_ab_lb.get(0, "end")):
-                if ab in wanted:
-                    self.cmp_ab_lb.selection_set(i)
-        # клиники: отметить сохранённые (если они есть в текущем файле)
-        saved_clinics = spec.get("clinics") or []
-        known = [c for c in saved_clinics if c in self._clinic_vars]
+        for ab, var in self._ab_vars.items():
+            var.set(ab in wanted)
+        saved = spec.get("clinics") or []
+        known = [c for c in saved if c in self._clinic_vars]
         if known:
             for cl, var in self._clinic_vars.items():
                 var.set(cl in set(known))
+        by = spec.get("compare_by") or ["organism"]
+        for k, var in self._cmp_by_vars.items():
+            var.set(k in by)
+        if spec.get("min_n") is not None:
+            self.min_n_entry.delete(0, "end")
+            self.min_n_entry.insert(0, str(parse_min_significant(
+                spec["min_n"], CMP_MIN_SIGNIFICANT)))
+        if spec.get("basis") in self._basis_labels:
+            self.basis_menu.set(self._basis_labels[spec["basis"]])
+        if spec.get("dedup") in self._dedup_labels:
+            self.dedup_menu.set(self._dedup_labels[spec["dedup"]])
         self._update_cmp_info()
         self.log(f"Настройки сравнения загружены: {os.path.basename(path)}"
-                 + ("" if known else " (клиники из пресета не найдены в текущем файле — "
-                                     "будут использованы все клиники файла)"))
+                 + ("" if known else " (клиники пресета не найдены — взяты все клиники файла)"))
 
-    # ------------------------------------------------------------------
-    # Конструктор дополнительных листов
-    # ------------------------------------------------------------------
-    def open_sheet_builder(self):
-        dlg = SheetBuilderDialog(self,
-                                 antibiotics_getter=lambda: self._antibiotics_cache,
-                                 clinics_getter=lambda: self._clinics_cache)
-        dlg.wait_window()
-        if dlg.specs is not None:  # нажата кнопка «Применить»
-            self._sheet_specs = dlg.specs
-            n = len(self._sheet_specs)
-            self.builder_info.configure(text=f"доп. листов: {n}")
-            names = ", ".join(s["name"] for s in self._sheet_specs[:5])
-            self.log(f"Конструктор: добавлено листов — {n} ({names})"
-                     + ("…" if n > 5 else ""))
-
-    def select_output(self):
-        filename = filedialog.asksaveasfilename(
-            title="Сохранить результат как",
-            defaultextension=".xlsx",
-            filetypes=[("Excel files", "*.xlsx")])
-        if filename:
-            self.output_file.set(filename)
-
-    def open_output_folder(self):
-        path = self.output_file.get().strip()
-        folder = os.path.dirname(path) if path else ""
-        if folder and os.path.isdir(folder):
-            try:
-                if os.name == "nt":
-                    os.startfile(folder)  # noqa
-                elif os.name == "posix":
-                    opener = "open" if __import__("sys").platform == "darwin" else "xdg-open"
-                    __import__("subprocess").Popen([opener, folder])
-                self.log(f"Открыта папка: {folder}")
-            except Exception as e:
-                self.log(f"Не удалось открыть папку: {e}")
+    # ------------------------------------------------------------------ #
+    #  Конструктор листов
+    # ------------------------------------------------------------------ #
+    def _update_builder_info(self):
+        if self._is_compare_mode():
+            self.builder_info.configure(text="режим сравнения: листы 1–3 не создаются")
         else:
-            self.log("Папка результата ещё не выбрана.")
+            self.builder_info.configure(text=f"доп. листов: {len(self._sheet_specs)}")
 
-    # ------------------------------------------------------------------
-    # Журналирование (через очередь — безопасно из фонового потока)
-    # ------------------------------------------------------------------
-    def log(self, message):
-        self._log_queue.put(str(message))
+    def open_sheet_builder(self):
+        if self._busy:
+            messagebox.showinfo("Занято", "Дождитесь завершения текущей операции.",
+                                parent=self)
+            return
+        if not self._antibiotics_cache:
+            messagebox.showwarning(
+                "Файл не загружен",
+                "Сначала выберите исходный файл — конструктору нужен список антибиотиков.",
+                parent=self)
+            return
+        try:
+            params = inspect.signature(SheetBuilderDialog.__init__).parameters
+        except (TypeError, ValueError):
+            params = {}
 
-    # ------------------------------------------------------------------
-    # Запуск обработки
-    # ------------------------------------------------------------------
+        if "antibiotics_getter" in params:
+            kw = dict(antibiotics_getter=lambda: self._antibiotics_cache,
+                      clinics_getter=lambda: self._clinics_cache)
+            if "initial_specs" in params:
+                kw["initial_specs"] = self._sheet_specs
+            dlg = SheetBuilderDialog(self, **kw)
+            self._builder_dlg = dlg
+            dlg.wait_window()
+            self._builder_dlg = None
+            if getattr(dlg, "specs", None) is not None:
+                self._accept_specs(dlg.specs)
+        else:
+            dlg = SheetBuilderDialog(self, on_apply=self._accept_specs,
+                                     antibiotics=self._antibiotics_cache,
+                                     clinics=self._clinics_cache,
+                                     specs=self._sheet_specs)
+            self._builder_dlg = dlg
+            dlg.wait_window()
+            self._builder_dlg = None
+
+    def _accept_specs(self, specs):
+        self._sheet_specs = list(specs or [])
+        self._update_builder_info()
+        names = ", ".join(s.get("name", "?") for s in self._sheet_specs[:5])
+        self.log(f"Конструктор: принято листов — {len(self._sheet_specs)} ({names})"
+                 + ("…" if len(self._sheet_specs) > 5 else ""))
+
+    # ------------------------------------------------------------------ #
+    #  Запуск обработки Excel
+    # ------------------------------------------------------------------ #
     def run_processing(self):
-        if self._processing:
+        if self._busy:
             return
         input_path = self.input_file.get().strip()
         output_path = self.output_file.get().strip()
@@ -567,161 +954,152 @@ class App(ctk.CTk):
 
         styled = bool(self.styled_var.get())
         min_n = self.current_min_n()
+        params = self._load_params()
+        basis = self.current_basis()
         compare_mode = self._is_compare_mode()
+        mode_txt = self.clinic_menu.get()
+        per_clinic = bool(self.per_clinic_var.get()) and mode_txt == ALL_CLINICS_LABEL
         specs = [] if compare_mode else list(self._sheet_specs)
-
+        spec = None
         if compare_mode:
-            # отдельный режим «Сравнение клиник»: клиники чекбоксами,
-            # антибиотики списком (пусто = все); базовые листы не создаются
-            clinics_sel = self.selected_clinics()
-            if len(clinics_sel) < 2:
-                self._error("В режиме «Сравнение клиник» отметьте минимум две клиники "
-                            "(чекбоксы под выбором файла).")
+            if len(self.selected_clinics()) < 2:
+                self._error("В режиме «Сравнение клиник» отметьте минимум две клиники.")
                 return
             spec = self._build_compare_spec()
-            mode_txt = COMPARE_CLINICS_LABEL
-        else:
-            spec = None
-            mode_txt = self.clinic_menu.get()
 
-        self._processing = True
-        self.run_btn.configure(state="disabled", text="Обработка…", fg_color="gray45")
-        self.log_area.configure(state="normal")
-        self.log_area.delete("1.0", "end")
-        self.log_area.configure(state="disabled")
-        self.progress.start()
-        self.log("Начало обработки...")
-
+        preloaded = self._preloaded_for_run()
+        self._clear_log()
+        self.log("Начало обработки…")
+        self.log(f"Методика: знаменатель n = S+I+R; дедупликация — "
+                 f"{self._dedup_labels.get(params['dedup_mode'], params['dedup_mode'])}; "
+                 f"база процентов — {basis}; стандарт — {params['breakpoint_standard']}.")
+        self.log("Порог значимости: "
+                 + (f"n ≥ {min_n}." if min_n else "не применяется (0)."))
         if compare_mode:
-            self.log(f"Режим: {COMPARE_CLINICS_LABEL}. "
-                     f"Клиники: {', '.join(spec['clinics'])}. "
-                     f"Антибиотики: "
-                     + (f"все ({len(self._antibiotics_cache)})" if not spec['antibiotics']
-                        else ", ".join(spec['antibiotics']))
-                     + (f". Порог значимости: n≥{min_n}." if min_n else
-                        ". Порог значимости не применяется.")
+            self.log(f"Режим: {COMPARE_CLINICS_LABEL}. Клиники: {', '.join(spec['clinics'])}. "
+                     + ("Антибиотики: все." if not spec['antibiotics']
+                        else f"Антибиотики: {len(spec['antibiotics'])} шт.")
                      + " Базовые листы 1–3 не создаются.")
         else:
-            self.log(f"Клиника: {mode_txt}"
-                     + (f". Порог значимости: n≥{min_n}." if min_n else ""))
+            self.log(f"Клиника/режим: {mode_txt}"
+                     + (" (отдельный файл на клинику)" if per_clinic else "") + ".")
             if specs:
                 self.log(f"План: 3 базовых листа + {len(specs)} из конструктора: "
-                         + ", ".join(s['name'] for s in specs))
+                         + ", ".join(s.get('name', '?') for s in specs))
+        if preloaded is None and not per_clinic:
+            self.log("Кэш не подходит к текущим параметрам — файл будет прочитан заново.")
 
-        thread = threading.Thread(target=self._task,
-                                  args=(input_path, output_path, styled, specs,
-                                        mode_txt, compare_mode, spec, min_n),
-                                  daemon=True)
-        thread.start()
+        self._run_bg(lambda: self._excel_worker(
+            input_path, output_path, styled, specs, mode_txt,
+            compare_mode, spec, min_n, params, basis, per_clinic, preloaded),
+            "Формирование отчёта…")
 
-    def _task(self, input_path, output_path, styled, specs, mode_txt,
-              compare_mode=False, compare_spec=None, min_n=0):
-        # Из фонового потока не трогаем Tk напрямую — только очередь и флаг.
-        try:
-            if compare_mode:
-                built = run_clinic_comparison(input_path, output_path, compare_spec,
-                                              styled=styled, log_func=self.log)
-                names = ", ".join(built.keys())
-                self._log_queue.put(f"Результат сохранён: {output_path} "
-                                    f"(листы: {names})")
-            elif mode_txt == ALL_CLINICS_LABEL:
-                results = run_pipeline_multi_clinic(
-                    input_path, output_path, styled=styled, log_func=self.log,
-                    extra_sheets=specs, global_min_n=min_n)
-                listing = "; ".join(f"{cl}: {os.path.basename(p)}"
-                                    for cl, p in results.items())
-                self._log_queue.put(f"Создано файлов: {len(results)} — {listing}")
-            else:
-                # выбранная клиника из меню; если её нет в файле (например,
-                # «Общая выборка») — обычная обработка всего файла
-                clinic = None if mode_txt in (ALL_CLINICS_LABEL, DEFAULT_CLINIC_LABEL) \
-                    else mode_txt
-                run_pipeline(input_path, output_path, styled=styled,
-                             log_func=self.log, extra_sheets=specs,
-                             clinic=clinic, global_min_n=min_n)
-                self._log_queue.put(f"Результат сохранён: {output_path}")
-            self._finished_ok = True
-        except Exception as e:
-            self._log_queue.put(f"ОШИБКА: {e}")
-            self._finished_ok = False
-        finally:
-            self._finished.set()
+    def _excel_worker(self, input_path, output_path, styled, specs, mode_txt,
+                      compare_mode, compare_spec, min_n, params, basis,
+                      per_clinic, preloaded):
+        if compare_mode:
+            kw = _filter_kwargs(run_clinic_comparison,
+                                dict(preloaded=preloaded,
+                                     dedup_mode=params['dedup_mode'], basis=basis))
+            built = run_clinic_comparison(input_path, output_path, compare_spec,
+                                          styled=styled, log_func=self.log,
+                                          global_min_n=min_n, **kw)
+            self.log(f"Результат сохранён: {output_path} "
+                     f"(листы: {', '.join(built.keys())})")
+        elif per_clinic:
+            kw = _filter_kwargs(run_pipeline_multi_clinic,
+                                dict(params, basis=basis))
+            results = run_pipeline_multi_clinic(input_path, output_path, styled=styled,
+                                                log_func=self.log, extra_sheets=specs,
+                                                global_min_n=min_n, **kw)
+            listing = "; ".join(f"{cl}: {os.path.basename(p)}"
+                                for cl, p in results.items())
+            self.log(f"Создано файлов: {len(results)} — {listing}")
+        else:
+            clinic = None if mode_txt in (ALL_CLINICS_LABEL, DEFAULT_CLINIC_LABEL) \
+                else mode_txt
+            kw = _filter_kwargs(run_pipeline, dict(params, basis=basis,
+                                                   preloaded=preloaded))
+            res = run_pipeline(input_path, output_path, styled=styled,
+                               log_func=self.log, extra_sheets=specs,
+                               clinic=clinic, global_min_n=min_n, **kw)
+            self.log(f"Результат сохранён: {output_path}")
+            if isinstance(res, dict) and res.get("violations"):
+                self.log(f"ВНИМАНИЕ: нарушений инвариантов — {res['violations']}. "
+                         f"Откройте лист «Проверки».")
 
-    def _poll_log_queue(self):
-        try:
-            while True:
-                msg = self._log_queue.get_nowait()
-                stamp = datetime.now().strftime("%H:%M:%S")
-                self.log_area.configure(state="normal")
-                if msg.startswith("ОШИБКА"):
-                    line = f"[{stamp}] ⛔ {msg}\n"
-                elif "✅" in msg or "завершена" in msg:
-                    line = f"[{stamp}] ✅ {msg}\n"
-                else:
-                    line = f"[{stamp}]  {msg}\n"
-                self.log_area.insert("end", line)
-                self.log_area.see("end")
-                self.log_area.configure(state="disabled")
-                self.status.configure(text=msg[:110])
-        except queue.Empty:
-            pass
-        # Завершение фоновой задачи обрабатываем в главном потоке
-        if self._processing and self._finished.is_set():
-            self.progress.stop()
-            self.progress.set(0)
-            self.run_btn.configure(state="normal", text="▶  Запустить обработку", fg_color=ACCENT)
-            self.pdf_btn.configure(state="normal", text="📄 PDF-отчёт для руководителя")
-            self._processing = False
-            ok = getattr(self, "_finished_ok", False)
-            self._finished.clear()
-            if not ok:
-                from tkinter import messagebox
-                messagebox.showerror("Ошибка", "При обработке произошла ошибка.\nПодробности — в журнале.")
-        self.after(100, self._poll_log_queue)
-
-    def run_pdf_report(self):
-        """Запуск генерации PDF в фоновом потоке."""
+    # ------------------------------------------------------------------ #
+    #  PDF (тот же busy-guard, что и у Excel)
+    # ------------------------------------------------------------------ #
+    def run_pdf(self):
+        if self._busy:
+            messagebox.showinfo("Занято", "Дождитесь завершения текущей операции.",
+                                parent=self)
+            return
         input_path = self.input_file.get().strip()
         if not input_path or not os.path.isfile(input_path):
             self._error("Сначала выберите исходный файл.")
             return
-
-        # Путь: рядом с исходным, имя <исходный>_отчёт_руководителя.pdf
         dirname = os.path.dirname(input_path)
         basename = os.path.splitext(os.path.basename(input_path))[0]
         stamp = datetime.now().strftime("%Y%m%d_%H%M")
         output_path = os.path.join(dirname, f"{basename}_отчёт_{stamp}.pdf")
-
-        # Определяем клинику: если выбрана конкретная — используем её
         mode = self.clinic_menu.get()
-        clinic = None
-        if mode not in (ALL_CLINICS_LABEL, COMPARE_CLINICS_LABEL, DEFAULT_CLINIC_LABEL):
-            clinic = mode
+        clinic = None if mode in (ALL_CLINICS_LABEL, COMPARE_CLINICS_LABEL,
+                                  DEFAULT_CLINIC_LABEL) else mode
+        min_n = self.current_min_n()
+        params = self._load_params()
+        preloaded = self._preloaded_for_run()
+        self.log(f"Запуск генерации PDF-отчёта (порог n ≥ {min_n})…")
+        self._run_bg(lambda: self._pdf_worker(input_path, output_path, clinic,
+                                              min_n, params, preloaded),
+                     "Формирование PDF…")
 
-        self._processing = True
-        self.pdf_btn.configure(state="disabled", text="Формирование PDF…")
-        self.progress.start()
-        self.log("Запуск генерации PDF-отчёта…")
+    def _pdf_worker(self, input_path, output_path, clinic, min_n, params, preloaded):
+        kw = _filter_kwargs(core_run_pdf_report,
+                            dict(min_n=min_n,
+                                 dedup_mode=params['dedup_mode'],
+                                 breakpoint_standard=params['breakpoint_standard'],
+                                 preloaded=preloaded))
+        core_run_pdf_report(input_path, output_path, clinic=clinic,
+                            log_func=self.log, **kw)
+        self.log(f"PDF-отчёт сохранён: {output_path}")
 
-        def task():
-            try:
-                from app_core import run_pdf_report
-                run_pdf_report(input_path, output_path,
-                            clinic=clinic, log_func=self.log)
-                self._log_queue.put(f"✅ PDF-отчёт сохранён: {output_path}")
-                self._finished_ok = True
-            except Exception as e:
-                self._log_queue.put(f"ОШИБКА PDF: {e}")
-                self._finished_ok = False
-            finally:
-                self._finished.set()
-
-        threading.Thread(target=task, daemon=True).start()
+    # ------------------------------------------------------------------ #
+    #  Прочее
+    # ------------------------------------------------------------------ #
+    def open_output_folder(self):
+        path = self.output_file.get().strip() or self.input_file.get().strip()
+        folder = os.path.dirname(os.path.abspath(path)) if path else ""
+        if not folder or not os.path.isdir(folder):
+            self.log("Папка результата ещё не выбрана.")
+            return
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(folder)                      # noqa: S606
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", folder])
+            else:
+                subprocess.Popen(["xdg-open", folder])
+            self.log(f"Открыта папка: {folder}")
+        except Exception as e:                            # noqa: BLE001
+            self.log(f"Не удалось открыть папку: {e}")
 
     def _error(self, text):
-        from tkinter import messagebox
-        messagebox.showerror("Ошибка", text)
+        messagebox.showerror("Ошибка", text, parent=self)
         self.log(f"ОШИБКА: {text}")
+
+    def _on_close(self):
+        if self._busy:
+            if not messagebox.askyesno(
+                    "Идёт обработка",
+                    "Отчёт ещё формируется. Прервать и выйти?", parent=self):
+                return
+        self._closing = True
+        try:
+            self.destroy()
+        except Exception:                                 # noqa: BLE001
+            pass
 
 
 if __name__ == "__main__":
