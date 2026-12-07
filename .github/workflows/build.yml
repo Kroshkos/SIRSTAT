@@ -23,6 +23,7 @@ jobs:
             artifact_name: microbiology-macos
             zip_name: SIRSTAT-macos.zip
             archive_cmd: ditto -c -k --sequesterRsrc "dist/SIRSTAT.app" "SIRSTAT-macos.zip"
+
     # Секреты подписи (см. SIGNING.md): пустые — сборка выходит без подписи,
     # workflow при этом не падает.
     env:
@@ -37,6 +38,7 @@ jobs:
 
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -155,7 +157,11 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+
     steps:
+      - name: Checkout (для CHANGELOG.md)
+        uses: actions/checkout@v4
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -186,59 +192,217 @@ jobs:
           echo "Detected channel: $CHANNEL (prerelease=$IS_PRE)"
 
       - name: Compose release notes
+        env:
+          # нужны только чтобы честно указать статус подписи в описании
+          WIN_P12_BASE64: ${{ secrets.WIN_CODESIGN_P12_BASE64 }}
+          MAC_CERT_BASE64: ${{ secrets.MAC_INSTALLER_CERT_BASE64 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           CHANNEL="${{ steps.channel.outputs.channel }}"
+          REPO="${GITHUB_REPOSITORY}"
+          VER="${TAG#v}"
+          BASE="$(printf '%s' "$VER" | cut -d- -f1)"
+          MM="$(printf '%s' "$BASE" | awk -F. '{print $1"."$2}')"
+
+          # ---------- «Что нового» берём из CHANGELOG.md ----------
+          CH=""
+          for p in CHANGELOG.md docs/CHANGELOG.md doc/CHANGELOG.md; do
+            if [ -f "$p" ]; then CH="$p"; break; fi
+          done
+          : > whats_new.md
+          if [ -n "$CH" ]; then
+            extract() {
+              awk -v pat="$1" '
+                /^##[[:space:]]*\[/ {
+                  if (found) exit
+                  if (index($0, pat)) { found=1; next }
+                  next
+                }
+                found { print }
+              ' "$CH"
+            }
+            for pat in "[v${BASE}]" "[v${MM}]" "[${BASE}]" "[${MM}]"; do
+              extract "$pat" > whats_new.md
+              if [ -s whats_new.md ]; then break; fi
+            done
+            sed -i 's/[[:space:]]*$//' whats_new.md
+            sed -i '/^---$/d' whats_new.md
+          fi
+
+          # ---------- статус подписи ----------
+          if [ -n "${WIN_P12_BASE64:-}" ]; then
+            WIN_SIGN='- **Windows** — сборка подписана Authenticode (доверенный издатель).'
+          else
+            WIN_SIGN='- **Windows** — сборка **не подписана**: SmartScreen может показать «Неизвестный издатель».'
+          fi
+          if [ -n "${MAC_CERT_BASE64:-}" ]; then
+            if [ -n "${APPLE_ID:-}" ]; then
+              MAC_SIGN='- **macOS** — сборка подписана Developer ID и нотариована Apple.'
+            else
+              MAC_SIGN='- **macOS** — сборка подписана Developer ID, но **не нотариована**: Gatekeeper может предупредить.'
+            fi
+          else
+            MAC_SIGN='- **macOS** — сборка **не подписана**: Gatekeeper может заблокировать первый запуск.'
+          fi
+
+          # ---------- размеры и контрольные суммы ----------
+          : > files.md
+          for f in artifacts/*.zip; do
+            printf -- '- `%s` — %s\n' "$(basename "$f")" "$(du -h "$f" | cut -f1)" >> files.md
+          done
+          ( cd artifacts && sha256sum *.zip ) > sha256.txt
+
+          # ---------- тело релиза ----------
           {
             echo "## SIRSTAT ${TAG}"
             echo
+
             case "$CHANNEL" in
               alpha)
-                echo "> 🧪 **Pre-alpha / alpha.** Очень ранняя сборка."
-                echo "> Функциональность нестабильна, интерфейс и формат данных"
-                echo "> могут меняться, возможны потери данных."
+                echo "> 🧪 **Alpha.** Очень ранняя сборка: интерфейс и формат данных могут"
+                echo "> меняться, возможны ошибки и потеря настроек."
                 echo "> **Не используйте в рабочих задачах.**"
                 ;;
               beta)
-                echo "> 🅱️ **Beta.** Функциональность в целом готова, идёт тестирование."
-                echo "> Возможны ошибки и небольшие изменения API/UI."
-                echo "> Пожалуйста, сообщайте о проблемах в Issues."
+                echo "> 🅱️ **Beta.** Функциональность готова, идёт тестирование."
+                echo "> Возможны ошибки и небольшие изменения интерфейса."
+                echo "> О проблемах сообщайте в [Issues](https://github.com/${REPO}/issues)."
                 ;;
               rc)
-                echo "> 🚦 **Release candidate.** Финальное тестирование перед стабильным релизом."
-                echo "> Если критических ошибок не обнаружено, эта версия станет стабильной."
+                echo "> 🚦 **Release candidate.** Финальная проверка перед стабильным релизом."
+                echo "> Если критических ошибок не найдено, эта версия станет стабильной."
                 ;;
               prerelease)
                 echo "> ⚠️ **Pre-release.** Версия выпущена на предварительной стадии."
                 ;;
               stable)
-                echo "> ✅ **Stable release.** Проверенная стабильная версия,"
-                echo "> рекомендованная для повседневного использования."
+                echo "> ✅ **Stable release.** Стабильная версия для повседневной работы."
                 ;;
             esac
             echo
-            echo "Автономное (не требует установленного Python) сборка приложения"
-            echo "**SIRSTAT** — обработка микробиологических данных (посевы,"
-            echo "антибиотикограммы, эпидемиология, резистентность)."
+
+            cat <<'EOF'
+          **SIRSTAT** — локальный анализ антибиотикорезистентности и эпидемиологии посевов.
+          Читает выгрузку лабораторной системы (LIS), различает пробы и изоляты, считает
+          кумулятивную антибиотикограмму и формирует книгу Excel и PDF-отчёт для руководителя.
+
+          Автономная сборка: **установленный Python не требуется** (внутри Python 3.11).
+          Данные не покидают компьютер — сетевых обращений в программе нет.
+
+          Знаменатель процентов везде `n = S + I + R`; ответы «НД» вынесены в «Охват%».
+          Программа агрегирует готовые буквы S/I/R из LIS и **не перепроверяет** интерпретацию МПК.
+          EOF
             echo
-            echo "### Документация"
-            echo "Полная инструкция пользователя — в README репозитория:"
-            echo "<https://github.com/Kroshkos/SIRSTAT/blob/main/README.md>"
+
+            echo "## Что нового в ${TAG}"
             echo
-            echo "### Как запустить"
-            echo "- **Windows**: распакуйте \`SIRSTAT-windows.zip\`, запустите \`SIRSTAT.exe\`."
-            echo "- **macOS**: распакуйте \`SIRSTAT-macos.zip\`, откройте \`SIRSTAT.app\`"
-            echo "  (при первом запуске: правый клик → «Открыть», либо"
-            echo "  \`xattr -dr com.apple.quarantine SIRSTAT.app\`)."
+            if [ -s whats_new.md ]; then
+              cat whats_new.md
+              echo
+              echo "Полная история версий — [CHANGELOG.md](https://github.com/${REPO}/blob/main/${CH:-CHANGELOG.md})."
+            else
+              echo "Список изменений этой версии не найден в CHANGELOG.md."
+              echo "Смотрите [историю версий](https://github.com/${REPO}/blob/main/CHANGELOG.md)."
+            fi
             echo
-            echo "### Подпись сборок"
-            echo "В настоящий момент сборки выходят"
-            echo "неподписанными — антивирусы/SmartScreen могут показывать"
-            echo "предупреждение об источнике."
+
+            cat <<'EOF'
+          ## Скачать и запустить
+
+          Выберите архив для своей системы в разделе **Assets** ниже.
+          EOF
+            cat files.md
             echo
-            echo "### Автор:"
-            echo "Коршунов Константин Сергеевич (tg: <https://t.me/kroshkos>)"
+            cat <<'EOF'
+
+          **Windows**
+          1. Распакуйте `SIRSTAT-windows.zip` в папку с правами записи (например, `C:\SIRSTAT`).
+          2. Запустите `SIRSTAT.exe`.
+          3. Если SmartScreen предупреждает: «Подробнее» → «Выполнить в любом случае».
+
+          **macOS**
+          1. Распакуйте `SIRSTAT-macos.zip`, перенесите `SIRSTAT.app` в «Программы».
+          2. Первый запуск: правый клик → «Открыть».
+          3. Если приложение заблокировано, снимите карантин:
+             `xattr -dr com.apple.quarantine /Applications/SIRSTAT.app`
+
+          Антивирусы и SmartScreen реагируют на неподписанные сборки PyInstaller —
+          это ложное срабатывание, а не обнаруженная угроза.
+          EOF
+            echo
+
+            echo "## Подпись сборок"
+            echo
+            echo "$WIN_SIGN"
+            echo "$MAC_SIGN"
+            echo
+            echo "Настройка сертификатов описана в [SIGNING.md](https://github.com/${REPO}/blob/main/SIGNING.md)."
+            echo
+
+            echo "## Проверка целостности"
+            echo
+            echo "SHA-256 архивов:"
+            echo
+            echo '```'
+            cat sha256.txt
+            echo '```'
+            echo
+            cat <<'EOF'
+          Проверить в PowerShell: `Get-FileHash .\SIRSTAT-windows.zip -Algorithm SHA256`
+          Проверить в macOS/Linux: `shasum -a 256 SIRSTAT-macos.zip`
+          EOF
+            echo
+
+            cat <<'EOF'
+          ## Документация
+
+          - Полное руководство пользователя — README репозитория.
+          - **Встроенная инструкция**: кнопка «📘 Инструкция» в шапке программы или клавиша **F1**.
+            Внутри — режимы, методика расчёта, обоснование правил и раздел «Что изменилось в этой версии».
+          - Сборка релизов и подпись — RELEASE.md и SIGNING.md.
+          EOF
+            echo
+            echo "- [README.md](https://github.com/${REPO}/blob/main/README.md)"
+            echo "- [CHANGELOG.md](https://github.com/${REPO}/blob/main/CHANGELOG.md)"
+            echo "- [RELEASE.md](https://github.com/${REPO}/blob/main/RELEASE.md)"
+            echo "- [SIGNING.md](https://github.com/${REPO}/blob/main/SIGNING.md)"
+            echo
+
+            cat <<'EOF'
+          ## После установки: с чего начать чтение отчёта
+
+          Откройте листы в таком порядке — это защищает от неверных выводов:
+
+          1. **«Проверки»** — все инварианты должны быть `OK`.
+          2. **«Сводка»** — стандарт breakpoints, период, учитываемые заборы,
+             режим распределения материалов, число исключённых проб.
+          3. **«Исключено»** и **«Не тестировались»** — что не вошло в расчёт и почему.
+          4. Только затем базовые листы и листы конструктора.
+
+          Если хотя бы одна строка «Проверки» — `ОШИБКА`, отчёт публиковать нельзя.
+          EOF
+            echo
+
+            cat <<'EOF'
+          ## Лицензия
+
+          Проприетарная некоммерческая лицензия SIRSTAT v1.0 (файл LICENSE).
+          Коммерческое использование **запрещено** без письменного разрешения автора.
+          По вопросам лицензирования: liot_public@mail.ru
+
+          ## Автор и обратная связь
+
+          Коршунов Константин Сергеевич (Kroshkos)
+          Telegram: <https://t.me/kroshkos> · Почта: liot_public@mail.ru
+          EOF
+            echo
+            echo "Ошибки и предложения — в [Issues](https://github.com/${REPO}/issues)."
+            echo "Приложите текст ошибки из журнала, строки «Источник данных», «Ключ пациента»,"
+            echo "«Клиники: режим …», лист «Проверки» и обезличенный фрагмент исходного файла."
           } > release_body.md
+
           cat release_body.md
 
       - name: Create / update release

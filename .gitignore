@@ -38,6 +38,3 @@ __pycache__/
 # Scratchpad и временные файлы
 scratchpad/
 temp/
-
-# Документация
-docs/

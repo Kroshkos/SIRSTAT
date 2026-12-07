@@ -3,23 +3,36 @@
 # SIRSTAT — анализ антибиотикорезистентности и эпидемиологии посевов
 # Copyright (c) 2026 [Коршунов Константин Сергеевич / Kroshkos]
 # Все права защищены.
+#
 # Это программное обеспечение является интеллектуальной собственностью автора.
 # Использование регулируется Лицензионным соглашением SIRSTAT v1.0 (файл LICENSE).
 # Коммерческое использование ЗАПРЕЩЕНО без письменного разрешения автора.
 # По вопросам лицензирования: liot_public@mail.ru
 # =============================================================================
 """
-app_core.py — ядро обработки микробиологических данных (финальная версия).
+app_core.py — ядро обработки микробиологических данных.
 
 Ключевые принципы:
-  * ЕДИНЫЙ слой RSI: колонки 'RSI::<антибиотик>' нормализуются один раз.
-  * Знаменатель процентов: n = S + I + R. «НД» вынесен в «Охват%».
-  * Дедупликация «пациент + вид» (WHONET) включена по умолчанию.
-  * Порог n по умолчанию = 0 (совместимость со старым API).
-  * Ничего не исчезает молча: листы «Исключено», «Не тестировались», «Проверки».
-  * Выравнивание только по индексу (.reindex), никаких .values[:len(...)].
-  * Безопасные приведения типов: _as_text, _bool_mask, _safe_int_series.
+  • ЕДИНЫЙ слой RSI: колонки 'RSI::<антибиотик>' нормализуются один раз.
+  • Знаменатель процентов: n = S + I + R. «НД» вынесен в «Охват%».
+  • Дедупликация «пациент + вид» (WHONET) включена по умолчанию.
+  • Ничего не исчезает молча: листы «Исключено», «Не тестировались», «Проверки».
+  • Выравнивание только по индексу (.reindex).
+  • Безопасные приведения типов: _as_text, _bool_mask, _safe_int_series.
+
+Изменения v11 (по итогам предварительной презентации):
+  1. Добавлен базовый лист «4» — антибиотикорезистентность с ГОЛОВНОЙ
+     группировкой по локализации (материалу):
+     Локализация → Антибиотик → Микроорганизм.
+  2. Заборы учитываются поштучно 1-й…5-й; пробы с номером забора 6+
+     полностью отсекаются при загрузке и не участвуют НИ В ОДНОМ расчёте.
+     Факт исключения фиксируется в «Исключено» и «Сводке».
+  3. Распределение материалов по категориям настраивается:
+     categorize_material(material, custom_mapping) + маркер EXCLUDED_MARKER.
+     Пользовательская карта хранится в data.attrs['custom_categories']
+     и автоматически применяется во всех листах, фильтрах, PDF и «Данные».
 """
+from __future__ import annotations
 
 import os
 import re
@@ -31,9 +44,9 @@ import numpy as np
 import pandas as pd
 from openpyxl.utils import get_column_letter
 
-# --------------------------------------------------------------------------- #
-#  Специальные метки и режимы
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Специальные метки и режимы
+# ---------------------------------------------------------------------------
 ALL_CLINICS_LABEL = 'Все клиники'
 DEFAULT_CLINIC_LABEL = 'Общая выборка'
 COMPARE_CLINICS_LABEL = '⚖️ Сравнение клиник'
@@ -47,7 +60,6 @@ _MATRIX_MODE_KEYS = (MATRIX_AB_ORG_KEY, MATRIX_AB_ONLY_KEY)
 
 AB_ALL_KEY = 'ALL'
 AB_ALL_LABEL = 'Все антибиотики'
-
 TOTAL_GROUP_KEY = 'total'
 
 DEFAULT_MIN_SIGNIFICANT = 0
@@ -65,6 +77,20 @@ BASIS_OPTIONS = {'S': 'S% — только чувствительные',
                  'SI': '(S+I)% — I по EUCAST = чувств. при увеличенной экспозиции'}
 DEFAULT_BASIS = 'S'
 
+# --- Заборы: поштучно 1..5, всё что дальше — отсекается ---------------------
+MAX_DRAW_INCLUDED = 5
+DRAW_BUCKETS = ['1-й', '2-й', '3-й', '4-й', '5-й']
+DRAW_EXCLUDED_LABEL = f'{MAX_DRAW_INCLUDED + 1}+'
+
+# --- Пользовательское распределение материалов ------------------------------
+EXCLUDED_MARKER = '__EXCLUDED__'
+
+DEFAULT_CATEGORIES = ['моча', 'мокрота и т.д.', 'кровь', 'катетер',
+                      'жидкость цереброспинальная', 'стерильные жидкости',
+                      'ЖКТ', 'РАНЫ', 'другие']
+DEFAULT_CATEGORIES3 = ['моча', 'мокрота', 'церебр', 'катетер и кровь',
+                       'раны', 'стерильные', 'ЖКТ', 'другие']
+
 COMPARE_CHART_MAX_BLOCKS = 8
 COMPARE_CHART_MAX_POINTS = 60
 CMP_MAX_DIFF_ROWS = 25
@@ -78,15 +104,15 @@ CMP_SCALES = [(80, 'C6EFCE', '006100'),
 CMP_SERIES_COLORS = ['4472C4', 'ED7D31', 'A5A5A5', 'FFC000', '5B9BD5',
                      '70AD47', '264478', '9E480E']
 
-RESERVED_SHEETS = {'1', '2', '3', 'Сводка', 'Данные', 'RSI',
+RESERVED_SHEETS = {'1', '2', '3', '4', 'Сводка', 'Данные', 'RSI',
                    'Исключено', 'Не тестировались', 'Проверки'}
 
 AB_METRICS = ['S', 'I', 'R', 'НД']
 AB_PCT_COLS = ['S%', 'I%', 'R%']
 
-# --------------------------------------------------------------------------- #
-#  Поля группировки, метрики, фильтры, шаблоны
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Поля группировки, метрики, фильтры, шаблоны
+# ---------------------------------------------------------------------------
 GROUP_FIELDS = [
     ('total', 'Всё вместе (итог без разбивки)'),
     ('clinic', 'Клиника'),
@@ -136,7 +162,6 @@ _MONTH_NAMES = ['Январь', 'Февраль', 'Март', 'Апрель', '�
                 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь']
 _WEEKDAY_NAMES = ['Понедельник', 'Вторник', 'Среда', 'Четверг',
                   'Пятница', 'Суббота', 'Воскресенье']
-DRAW_BUCKETS = ['1-й', '2-й', '3-й', '4+']
 
 METRIC_COLUMN_ORDER = [
     'Всего проб', 'Проб с ростом', 'Проб без роста', '% положительных',
@@ -188,9 +213,9 @@ SHEET_TEMPLATES = [
                     'pct_diagnostic', 'patients'], 'filter': 'none'}),
 ]
 
-# --------------------------------------------------------------------------- #
-#  Ключевые слова служебных колонок
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Ключевые слова служебных колонок
+# ---------------------------------------------------------------------------
 _HEADER_KEYWORDS = ('заказ', 'история болезни', 'дата', 'материал', 'фио',
                     'patient', 'date', 'material', 'fio')
 _ORGANISM_KEYS = ('микро', 'organism', 'возбудитель', 'идентификац',
@@ -219,15 +244,14 @@ _AB_SERVICE_TOKENS = {
     'рост', 'посев', 'лаборатория', 'врач', 'отделение', 'клиника', 'пол',
     'возраст', 'адрес', 'направление', 'примечание',
 }
-
 EMPTY_TOKENS = {'', 'nan', 'none', 'null', 'na', 'n/a', '-', '—',
                 '<пустое значение>', '<пусто>', 'пусто', 'нет данных'}
 _MIC_LIKE = re.compile(r'^[<>≤≥]=?\s*\d|^\d+([.,]\d+)?(/\d+([.,]\d+)?)?$')
 
 
-# --------------------------------------------------------------------------- #
-#  Базовые утилиты
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Базовые утилиты
+# ---------------------------------------------------------------------------
 def _norm(s):
     if s is None or (isinstance(s, float) and pd.isna(s)):
         return ''
@@ -358,8 +382,28 @@ def _pct(num, den):
     return (num / den * 100).round(1)
 
 
-def categorize_material(material):
+def _custom_map_from(df, custom_mapping=None):
+    """Пользовательская карта категорий: явный параметр или attrs датафрейма."""
+    if custom_mapping is not None:
+        return custom_mapping
+    return (getattr(df, 'attrs', None) or {}).get('custom_categories')
+
+
+def categorize_material(material, custom_mapping=None):
+    """
+    Классифицирует материал → (категория, категория3).
+
+    custom_mapping: {нормализованный материал: категория | EXCLUDED_MARKER}.
+    Если материал есть в карте — используется она; иначе — распределение
+    по умолчанию. EXCLUDED_MARKER означает «материал не учитывается».
+    """
     s = _norm(material)
+    if custom_mapping is not None:
+        cat = custom_mapping.get(s)
+        if cat == EXCLUDED_MARKER:
+            return EXCLUDED_MARKER, EXCLUDED_MARKER
+        if cat:
+            return cat, cat
     if not s:
         return 'другие', 'другие'
     if any(k in s for k in ('ликвор', 'спинномозг', 'цереброспин', 'цсж', 'csf')):
@@ -403,7 +447,6 @@ def parse_dates_mixed(series):
         if not miss.any():
             break
         out.loc[miss] = pd.to_datetime(txt[miss], format=fmt, errors='coerce')
-
     slash = out.isna() & txt.str.contains('/', regex=False)
     info = {'slash_locale': None, 'ambiguous': 0, 'unparsed': 0}
     if slash.any():
@@ -441,7 +484,7 @@ def _parse_titre(v):
     s = _clean(v).replace(' ', '').replace(',', '.')
     if not s:
         return np.nan
-    for pat in (r'10[\^\*]*(-?\d+)', r'1[eE](-?\d+)'):
+    for pat in (r'10[^*]*(-?\d+)', r'1[eE](-?\d+)'):
         m = re.search(pat, s)
         if m:
             return float(m.group(1))
@@ -452,9 +495,9 @@ def _parse_titre(v):
     return np.nan
 
 
-# --------------------------------------------------------------------------- #
-#  1. Чтение файла
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# 1. Чтение файла
+# ---------------------------------------------------------------------------
 def _excel_engine(filepath):
     ext = os.path.splitext(str(filepath))[1].lower()
     try:
@@ -476,21 +519,18 @@ def _open_excel(filepath, log_func=None):
             head = f.read(8)
     except OSError:
         head = b''
-
     if head[:4] == b'PK\x03\x04':
         primary = 'openpyxl'
     elif head[:8] == b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1':
         primary = 'xlrd'
     else:
         primary = 'xlrd' if ext == '.xls' else 'openpyxl'
-
     order = [primary] + [e for e in ('xlrd', 'openpyxl') if e != primary]
     try:
         import python_calamine  # noqa: F401
         order.append('calamine')
     except ImportError:
         pass
-
     last = None
     for eng in order:
         try:
@@ -504,7 +544,6 @@ def _open_excel(filepath, log_func=None):
             last = e
             if log_func:
                 log_func(f"Движок «{eng}» не смог открыть файл: {type(e).__name__}: {e}")
-
     raise ValueError(
         f"Не удалось прочитать файл «{os.path.basename(filepath)}».\n"
         f"Для .xls нужен xlrd, для .xlsx — openpyxl;\n"
@@ -575,8 +614,7 @@ def pick_sheet(xl, log_func=None):
         if best is None or score > best[0]:
             best = (score, name, df_try, hdr)
     if best is None:
-        raise ValueError(
-            "Не удалось распознать данные ни на одном листе.")
+        raise ValueError("Не удалось распознать данные ни на одном листе.")
     if log_func:
         log_func(f"Источник данных: лист '{best[1]}', строка заголовков №{best[3] + 1}.")
     return best[2], best[3]
@@ -642,13 +680,11 @@ def detect_ab_columns(df_raw, header_row_idx, ab_name_row, organism_pos, body):
             continue
         seen[raw] = seen.get(raw, 0) + 1
         name = raw if seen[raw] == 1 else f'{raw} [{seen[raw]}]'
-
         values = body[rsi_i].tolist()
         recognized = _count_true(values, lambda v: normalize_rsi(v) is not None)
         mic_like = _count_true(
             values,
             lambda v: bool(_clean(v)) and bool(_MIC_LIKE.match(str(v).strip())))
-
         if recognized == 0 and mic_like > 0:
             diag.append({'col': rsi_i,
                          'issue': f'«{name}»: в колонке RSI только MIC-значения — '
@@ -676,7 +712,6 @@ def detect_ab_columns(df_raw, header_row_idx, ab_name_row, organism_pos, body):
 def detect_clinic_source(df_raw, header_row_idx, ab_name_row, organism_pos,
                          body, clinic_pos, base):
     idx = body.index
-
     if clinic_pos is not None and clinic_pos < body.shape[1]:
         vals = body[clinic_pos].map(lambda v: _clean(v) if _looks_like_clinic_code(v) else '')
         if vals.ne('').any():
@@ -685,7 +720,6 @@ def detect_clinic_source(df_raw, header_row_idx, ab_name_row, organism_pos,
         else:
             return pd.Series(np.nan, index=idx), 'none', \
                 'столбец «Клиника» найден, но все значения пустые — файл трактуется как одна выборка'
-
     for r in range(max(0, header_row_idx - 3), header_row_idx):
         for k in range(0, min(organism_pos + 1, df_raw.shape[1])):
             cap = _norm(df_raw.iat[r, k])
@@ -700,7 +734,6 @@ def detect_clinic_source(df_raw, header_row_idx, ab_name_row, organism_pos,
             return pd.Series(np.nan, index=idx), 'none', \
                 (f'подпись «Клиника» найдена в строке {r + 1}, но значений клиник '
                  f'в столбце {k + 1} нет — файл трактуется как одна выборка')
-
     first = body[0].map(_clean) if body.shape[1] else pd.Series('', index=idx)
     is_code = first.map(_looks_like_clinic_code)
     is_sep = (is_code
@@ -719,21 +752,19 @@ def detect_clinic_source(df_raw, header_row_idx, ab_name_row, organism_pos,
     return pd.Series(np.nan, index=idx), 'none', 'признаков разделения на клиники нет'
 
 
-# --------------------------------------------------------------------------- #
-#  2. Модель «проба / изолят»
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# 2. Модель «проба / изолят»
+# ---------------------------------------------------------------------------
 def build_records(base, issues):
     df = base.copy()
     org = df['organism'].map(_as_text)
     df['organism'] = org
     on = org.map(_norm)
-
     is_toxin = on.str.contains('токсин', regex=False, na=False)
     toxin_neg = is_toxin & on.str.contains('не обнаруж|отрицат', regex=True, na=False)
     nogrowth = on.str.contains(
         r'роста нет|нет роста|не выделен|не обнаружен|не выявлен|стерильн|'
         r'нормальная микрофлора', regex=True, na=False) & ~is_toxin
-
     df['record_type'] = np.select(
         [is_toxin & ~toxin_neg, toxin_neg, nogrowth],
         ['toxin_pos', 'toxin_neg', 'no_growth'], default='isolate')
@@ -754,7 +785,6 @@ def build_records(base, issues):
 
     real = set(df.loc[df['record_type'].isin(['isolate', 'toxin_pos', 'toxin_neg']),
                       'sample_id'])
-
     drop = df['record_type'].eq('empty') & df['sample_id'].isin(real)
     for _, r in df[drop].iterrows():
         issues.append({'Тип': 'служебная строка пробы', 'Ключ': r['sample_id'],
@@ -767,6 +797,7 @@ def build_records(base, issues):
         issues.append({'Тип': 'дубль пробы без роста', 'Ключ': r['sample_id'],
                        'Причина': 'несколько пустых строк одной пробы'})
     df = df[~dup].copy()
+
     df.loc[df['record_type'].eq('empty'), 'record_type'] = 'no_growth'
     df.loc[df['record_type'].eq('no_growth'), 'organism'] = 'роста нет'
     df['is_positive'] = _bool_mask(df['record_type'].eq('isolate'))
@@ -774,11 +805,16 @@ def build_records(base, issues):
 
 
 def assign_order(df):
+    """
+    Номер забора материала у пациента. Бакеты 1-й…5-й поштучно;
+    заборы 6+ помечаются draw_excluded=True и отсекаются в load_data.
+    """
     out = df.copy()
     if 'sample_id' not in out.columns:
         out['order'] = 1
         out['draw_no'] = 1
         out['draw_bucket'] = '1-й'
+        out['draw_excluded'] = False
         return out
     s = out[['sample_id', 'patient_id', 'material_raw', 'date']].drop_duplicates('sample_id').copy()
     d = pd.to_datetime(s['date'], errors='coerce')
@@ -790,7 +826,9 @@ def assign_order(df):
     out['draw_no'] = pd.to_numeric(out['sample_id'].map(s.set_index('sample_id')['draw_no']),
                                    errors='coerce').fillna(1).astype('int64')
     out['order'] = out['draw_no']
-    out['draw_bucket'] = out['draw_no'].map(lambda k: f'{k}-й' if k <= 3 else '4+')
+    out['draw_bucket'] = out['draw_no'].map(
+        lambda k: f'{k}-й' if k <= MAX_DRAW_INCLUDED else DRAW_EXCLUDED_LABEL)
+    out['draw_excluded'] = out['draw_no'] > MAX_DRAW_INCLUDED
     return out
 
 
@@ -806,14 +844,14 @@ def mark_dedup(df, mode=DEFAULT_DEDUP_MODE, days=14):
     if mode == 'patient_species_period':
         keep = set()
         for _, g in iso.sort_values('date', na_position='last') \
-                       .groupby(['patient_id', 'organism']):
+                .groupby(['patient_id', 'organism']):
             last = None
             for idx, row in g.iterrows():
                 d = row['date']
                 if last is None or pd.isna(d) or (d - last).days >= days:
                     keep.add(idx)
-                    if pd.notna(d):
-                        last = d
+                if pd.notna(d):
+                    last = d
     else:
         keys = ['patient_id', 'organism']
         if mode == 'patient_species_material':
@@ -824,10 +862,13 @@ def mark_dedup(df, mode=DEFAULT_DEDUP_MODE, days=14):
     return out
 
 
-def _add_derived(df):
+def _add_derived(df, custom_mapping=None):
+    """Производные колонки. Категории — по пользовательской карте или умолчанию."""
     d = df.copy()
+    d.attrs = dict(getattr(df, 'attrs', None) or {})
+    cmap = _custom_map_from(df, custom_mapping)
     if 'material_raw' in d.columns:
-        cats = d['material_raw'].map(categorize_material)
+        cats = d['material_raw'].map(lambda x: categorize_material(x, cmap))
         d['category'] = cats.map(lambda t: t[0])
         d['category3'] = cats.map(lambda t: t[1])
     for c in ('year', 'quarter', 'year_quarter', 'month', 'year_month',
@@ -865,15 +906,66 @@ def _add_derived(df):
     return d
 
 
-# --------------------------------------------------------------------------- #
-#  3. Загрузка данных
-# --------------------------------------------------------------------------- #
+def _drop_excluded_rows(data, issues, log):
+    """
+    Отсечение проб с забором 6+ и материалов, помеченных EXCLUDED_MARKER.
+    Вызывается из load_data ДО любой статистики. Возвращает (data, счётчики).
+    """
+    counters = {'draw_rows': 0, 'draw_samples': 0,
+                'material_rows': 0, 'materials': []}
+    if data is None or data.empty:
+        return data, counters
+
+    # --- заборы 6+ ---
+    if 'draw_excluded' in data.columns:
+        mask = _bool_mask(data['draw_excluded'])
+        n_rows = int(mask.sum())
+        if n_rows:
+            n_samples = int(data.loc[mask, 'sample_id'].nunique()) \
+                if 'sample_id' in data.columns else n_rows
+            counters['draw_rows'] = n_rows
+            counters['draw_samples'] = n_samples
+            issues.append({
+                'Тип': f'забор {DRAW_EXCLUDED_LABEL}',
+                'Ключ': f'{n_samples} проб / {n_rows} строк',
+                'Причина': f'номер забора > {MAX_DRAW_INCLUDED} — пробы исключены '
+                           f'из всех расчётов (учитываются только заборы '
+                           f'1–{MAX_DRAW_INCLUDED})'})
+            log(f"Исключено проб с забором {DRAW_EXCLUDED_LABEL}: {n_samples} "
+                f"({n_rows} строк). Учитываются заборы 1–{MAX_DRAW_INCLUDED}.")
+            data = data[~mask].copy()
+
+    # --- материалы, исключённые пользователем ---
+    if 'category' in data.columns:
+        mask = data['category'].eq(EXCLUDED_MARKER)
+        n_rows = int(mask.sum())
+        if n_rows:
+            counters['material_rows'] = n_rows
+            excluded = (data.loc[mask, 'material_raw'].map(_as_text)
+                        .value_counts() if 'material_raw' in data.columns
+                        else pd.Series(dtype=int))
+            for mat, cnt in excluded.items():
+                counters['materials'].append(str(mat))
+                issues.append({
+                    'Тип': 'материал исключён',
+                    'Ключ': f'{mat} ({int(cnt)} строк)',
+                    'Причина': 'материал помечен пользователем как «не учитывать» '
+                               'в распределении материалов по категориям'})
+            log(f"Исключено материалов по настройке пользователя: "
+                f"{len(excluded)} ({n_rows} строк).")
+            data = data[~mask].copy()
+    return data, counters
+
+
+# ---------------------------------------------------------------------------
+# 3. Загрузка данных
+# ---------------------------------------------------------------------------
 def load_data(filepath, log_func=None, for_pdf=False, *,
               dedup_mode=DEFAULT_DEDUP_MODE, dedup_days=14,
-              titre_log_threshold=4.0):
+              titre_log_threshold=4.0, breakpoint_standard='не указана',
+              custom_mapping=None):
     log = log_func or (lambda m: None)
     log("Чтение файла…")
-
     xl = _open_excel(filepath, log_func=log)
     df_raw, header_row_idx = pick_sheet(xl, log_func=log)
     log(f"Строка заголовков найдена: №{header_row_idx + 1}")
@@ -910,7 +1002,6 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
 
     issues = []
     base = pd.DataFrame(index=body.index)
-
     base['order_no'] = col(order_pos)
     base['fio'] = col(fio_pos)
     base['material_raw'] = col(material_pos).replace('', 'прочее')
@@ -929,7 +1020,6 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
                        'Причина': 'каждая строка считается отдельным пациентом'})
     base['patient_id'] = pid.replace('', np.nan)
     log(f'Ключ пациента: {pid_src}.')
-
     base['patient_person'] = base['fio'].map(
         lambda v: re.sub(r'\s+', ' ', _clean(v)).lower() or np.nan)
 
@@ -951,7 +1041,6 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
     ab_name_row = detect_ab_name_row(df_raw, organism_pos, header_row_idx, log_func=log)
     clinic_ser, clinic_mode, clinic_note = detect_clinic_source(
         df_raw, header_row_idx, ab_name_row, organism_pos, body, clinic_pos, base)
-
     if clinic_mode == 'markers':
         drop_idx = clinic_ser.index[clinic_ser.notna()
                                     & base['organism'].eq('')
@@ -964,7 +1053,6 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
         base = base.drop(index=drop_idx)
         body = body.loc[base.index]
         clinic_ser = clinic_ser.loc[base.index]
-
     base['clinic'] = clinic_ser.fillna(DEFAULT_CLINIC_LABEL)
     log(f"Клиники: режим «{clinic_mode}» — {clinic_note}.")
 
@@ -973,7 +1061,6 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
     for d in diag:
         issues.append({'Тип': 'колонка антибиотика', 'Ключ': str(d['col']),
                        'Причина': d['issue']})
-
     norm_cols, ab_meta = {}, {}
     for p in pairs:
         raw_col = body[p['rsi_col']]
@@ -995,7 +1082,13 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
         data[k] = v.reindex(data.index)
 
     data = assign_order(data)
-    data = _add_derived(data)
+    data = _add_derived(data, custom_mapping=custom_mapping)
+
+    # --- Отсечение заборов 6+ и исключённых материалов (ДО всей статистики) ---
+    data, excl_counters = _drop_excluded_rows(data, issues, log)
+    if data.empty:
+        raise ValueError("После исключения заборов 6+ и отмеченных материалов "
+                         "данных не осталось.")
 
     rsi_cols = [c for c in data.columns if str(c).startswith('RSI::')]
     rsi_all = data[rsi_cols]
@@ -1017,12 +1110,10 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
                                   'не рассчитывается'})
 
     raw_iso_counts = (data[data['is_positive']].groupby('organism', dropna=False).size()
-                    if not data.empty else pd.Series(dtype=int))
+                      if not data.empty else pd.Series(dtype=int))
     data.attrs['raw_iso_counts'] = raw_iso_counts
-
     data = mark_dedup(data, dedup_mode, dedup_days)
 
-    # Проверка дубликатов имён в pairs
     name_counts = Counter(p['name'] for p in pairs)
     duplicates = {name: count for name, count in name_counts.items() if count > 1}
     if duplicates:
@@ -1054,12 +1145,12 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
             antibiotics.append(name)
             ab_indices.append(p['rsi_col'])
         else:
-            untested.append({'Антибиотик': name, 'Тип': ab_meta.get(name, {}).get('kind', ''),
+            untested.append({'Антибиотик': name,
+                             'Тип': ab_meta.get(name, {}).get('kind', ''),
                              'НД': int((ser == 'НД').sum()),
                              'Причина': 'нет ни одного S/I/R во всём файле'})
 
     clinics = _clinic_codes(data)
-
     meta = {'file': os.path.basename(str(filepath)),
             'sheet': str(getattr(xl, 'name', '') or ''),
             'header_row': header_row_idx + 1,
@@ -1068,19 +1159,26 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
             'titre_available': titre_available,
             'dedup_mode': dedup_mode, 'dedup_days': dedup_days,
             'basis': DEFAULT_BASIS,
+            'breakpoint_standard': breakpoint_standard,
             'clinic_mode': clinic_mode, 'clinic_note': clinic_note,
             'patient_key': pid_src,
+            'max_draw_included': MAX_DRAW_INCLUDED,
+            'excluded_draw_samples': excl_counters['draw_samples'],
+            'excluded_draw_rows': excl_counters['draw_rows'],
+            'excluded_material_rows': excl_counters['material_rows'],
+            'excluded_materials': excl_counters['materials'],
+            'custom_categories': bool(custom_mapping),
             'loaded_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 
     service = ['clinic', 'patient_id', 'patient_person', 'fio', 'order_no',
                'date', 'material_raw', 'organism', 'record_type', 'sample_id',
                'is_positive', 'has_ast', 'diagnostic', 'dedup_keep',
-               'draw_no', 'order', 'draw_bucket', 'category', 'category3',
+               'draw_no', 'order', 'draw_bucket', 'draw_excluded',
+               'category', 'category3',
                'year', 'quarter', 'year_quarter', 'month', 'year_month',
                'week', 'weekday', 'material_organism', '_month_order',
                'titre_log', 'significant_titre']
     df_main = data[[c for c in service if c in data.columns]].copy()
-
     ab_data = compute_ab_data(data, antibiotics, ab_indices,
                               group_cols=['organism'], log_func=log_func)
 
@@ -1088,6 +1186,7 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
     data.attrs['untested'] = pd.DataFrame(untested)
     data.attrs['ab_meta'] = ab_meta
     data.attrs['meta'] = meta
+    data.attrs['custom_categories'] = dict(custom_mapping) if custom_mapping else None
     df_main.attrs = dict(data.attrs)
 
     n_samples = int(data['sample_id'].nunique())
@@ -1101,12 +1200,17 @@ def load_data(filepath, log_func=None, for_pdf=False, *,
         f"токсинов {n_tox}; пациентов по ИБ {n_pat}, по ФИО {n_person}; "
         f"антибиотиков {len(antibiotics)} (+{len(untested)} без определений), "
         f"клиник {len(clinics)}.")
+    log(f"Заборы: учитываются 1–{MAX_DRAW_INCLUDED} поштучно; "
+        f"{DRAW_EXCLUDED_LABEL} исключены "
+        f"({excl_counters['draw_samples']} проб).")
+    if custom_mapping:
+        log("Распределение материалов: пользовательское "
+            f"(исключено материалов: {len(excl_counters['materials'])}).")
     if untested:
         log(f"Препаратов без определений: {len(untested)} — они вынесены в лист "
             f"«Не тестировались», а не потеряны.")
     if not antibiotics:
         log("ВНИМАНИЕ: не найдено ни одного антибиотика с результатами S/I/R.")
-
     return df_main, ab_data, data, antibiotics, ab_indices
 
 
@@ -1160,9 +1264,9 @@ def therapy_antibiotics(data, antibiotics, include_variants=False):
             if meta.get(a, {}).get('kind', 'therapy') in kinds]
 
 
-# --------------------------------------------------------------------------- #
-#  4. ЕДИНЫЙ расчёт антибиотикограммы
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# 4. ЕДИНЫЙ расчёт антибиотикограммы
+# ---------------------------------------------------------------------------
 def _rsi_series(data, antibiotic, col_idx=None):
     key = f'RSI::{antibiotic}'
     if key in data.columns:
@@ -1188,13 +1292,11 @@ def compute_ab_table(data, antibiotics, ab_indices, group_cols, antibiotic, *,
     pct_cols = AB_PCT_COLS + (['S+I%'] if basis == 'SI' else [])
     out_cols = keys + AB_METRICS + ['Total', 'n', 'Всего изолятов'] + pct_cols + \
         ['Охват%', 'НД%', 'Статус']
-
     sub = data[data['is_positive']] if only_positive else data
     if dedup and 'dedup_keep' in sub.columns:
         sub = sub[sub['dedup_keep']]
     if sub.empty:
         return pd.DataFrame(columns=out_cols)
-
     if keys:
         missing = [k for k in keys if k not in sub.columns]
         if missing:
@@ -1233,7 +1335,6 @@ def compute_ab_table(data, antibiotics, ab_indices, group_cols, antibiotic, *,
     cnt['Total'] = cnt.sum(axis=1)
     cnt['n'] = cnt[['S', 'I', 'R']].sum(axis=1)
     cnt['Всего изолятов'] = n_iso.astype(int)
-
     n = cnt['n']
     valid = (n > 0) if min_n <= 0 else (n >= min_n)
     for c, num in (('S%', cnt['S']), ('I%', cnt['I']), ('R%', cnt['R'])):
@@ -1242,7 +1343,6 @@ def compute_ab_table(data, antibiotics, ab_indices, group_cols, antibiotic, *,
         cnt['S+I%'] = _pct(cnt['S'] + cnt['I'], n).where(valid)
     cnt['Охват%'] = _pct(n, cnt['Всего изолятов'])
     cnt['НД%'] = _pct(cnt['НД'], cnt['Всего изолятов'])
-
     status = np.where(cnt['Всего изолятов'] == 0, 'нет изолятов',
                       np.where(n == 0, 'не тестировался',
                                np.where(valid, '', 'мало данных')))
@@ -1252,11 +1352,13 @@ def compute_ab_table(data, antibiotics, ab_indices, group_cols, antibiotic, *,
     cnt.loc[n >= CLSI_MIN_N, 'Статус'] = ''
     return cnt.reset_index()[out_cols]
 
+
 def _raw_key(k, group_cols):
     """Нормализует ключ для поиска в raw_n: скаляр ↔ кортеж."""
     if len(group_cols) == 1:
         return k[0] if isinstance(k, tuple) else k
     return k if isinstance(k, tuple) else tuple(k)
+
 
 def compute_ab_data(df, antibiotics, ab_indices, group_cols=None, min_n=0,
                     log_func=None, *, dedup=True, basis=DEFAULT_BASIS,
@@ -1264,7 +1366,7 @@ def compute_ab_data(df, antibiotics, ab_indices, group_cols=None, min_n=0,
     group_cols = list(group_cols or ['organism'])
     min_n = parse_min_significant(min_n)
     raw_n = (getattr(df, 'attrs', None) or {}).get('raw_iso_counts')
-    if raw_n is None:
+    if raw_n is None or (len(group_cols) > 1):
         raw_n = (df[df['is_positive']].groupby(group_cols, dropna=False).size()
                  if not df.empty else pd.Series(dtype=int))
     ab_data = {}
@@ -1279,8 +1381,6 @@ def compute_ab_data(df, antibiotics, ab_indices, group_cols=None, min_n=0,
         if t.empty:
             ab_data[ab] = pd.DataFrame()
             continue
-        t = t.rename(columns={f'{m}%': f'{m}_%' for m in AB_METRICS if f'{m}%' in t})
-        t = t.rename(columns={'Охват%': 'Охват_%', 'НД%': 'НД_%', 'S+I%': 'S+I_%'})
         t['Изолятов до дедуп.'] = [
             _as_int(raw_n.get(_raw_key(k, group_cols), 0))
             for k in t[group_cols].itertuples(index=False, name=None)]
@@ -1297,9 +1397,9 @@ def compute_ab_group_stats(data, antibiotics, ab_indices, group_cols, antibiotic
                             only_positive=only_positive)
 
 
-# --------------------------------------------------------------------------- #
-#  5. Посевная статистика
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# 5. Посевная статистика
+# ---------------------------------------------------------------------------
 def compute_stats(subdf):
     if subdf is None or subdf.empty:
         return (0, 0, 0, 0, 0.0, 0, 0.0)
@@ -1351,18 +1451,41 @@ def compute_group_stats(df, group_cols):
     return out[head + labels]
 
 
-# --------------------------------------------------------------------------- #
-#  6. Базовые листы
-# --------------------------------------------------------------------------- #
-def generate_sheet2(df, log_func=None):
+def _included_frame(df, custom_mapping=None):
+    """
+    Приводит фрейм к «учитываемому» виду: производные колонки,
+    без заборов 6+ и без исключённых материалов. Защита на случай,
+    если вызывающая сторона передала неотфильтрованные данные.
+    """
+    d = _add_derived(df, custom_mapping)
+    if 'draw_excluded' in d.columns:
+        d = d[~_bool_mask(d['draw_excluded'])]
+    elif 'draw_no' in d.columns:
+        d = d[pd.to_numeric(d['draw_no'], errors='coerce')
+              .fillna(1) <= MAX_DRAW_INCLUDED]
+    if 'category' in d.columns:
+        d = d[~d['category'].eq(EXCLUDED_MARKER)]
+    return d
+
+
+# ---------------------------------------------------------------------------
+# 6. Базовые листы
+# ---------------------------------------------------------------------------
+def generate_sheet2(df, log_func=None, custom_mapping=None):
+    """Лист «1»: посевы по категориям и заборам 1-й…5-й."""
     if df is None or df.empty:
         return pd.DataFrame()
-    d = _add_derived(df)
+    d = _included_frame(df, custom_mapping)
     if 'draw_bucket' not in d.columns:
         d = assign_order(d)
-    categories = ['всего', 'моча', 'мокрота и т.д.', 'кровь', 'катетер',
-                  'жидкость цереброспинальная', 'стерильные жидкости', 'ЖКТ',
-                  'РАНЫ', 'другие']
+        d = d[~_bool_mask(d.get('draw_excluded', pd.Series(False, index=d.index)))]
+    if d.empty:
+        return pd.DataFrame()
+
+    present = set(d['category'].dropna().astype(str)) if 'category' in d.columns else set()
+    extra = sorted(present - set(DEFAULT_CATEGORIES) - {EXCLUDED_MARKER}, key=str.lower)
+    categories = ['всего'] + DEFAULT_CATEGORIES + extra
+
     metrics = ['кол-во больных', 'всего проб', 'проб с ростом', 'роста нет',
                'изолятов', '% (+)', 'с АБЧ', '% с АБЧ']
 
@@ -1390,20 +1513,24 @@ def generate_sheet2(df, log_func=None):
     return pd.DataFrame(rows)
 
 
-def generate_sheet3(df, log_func=None):
+def generate_sheet3(df, log_func=None, custom_mapping=None):
+    """Лист «2»: микроорганизмы по заборам 1-й…5-й, разделы по категориям."""
     result = {}
     if df is None or df.empty:
         return result
-    d = _add_derived(df)
+    d = _included_frame(df, custom_mapping)
     if 'draw_bucket' not in d.columns:
         d = assign_order(d)
+        d = d[~_bool_mask(d.get('draw_excluded', pd.Series(False, index=d.index)))]
     pos = d[d['is_positive']].copy()
     if pos.empty:
         if log_func:
             log_func("Нет положительных проб для листа 2.")
         return result
-    categories3 = ['моча', 'мокрота', 'церебр', 'катетер и кровь', 'раны',
-                   'стерильные', 'ЖКТ', 'другие']
+
+    present3 = set(pos['category3'].dropna().astype(str))
+    extra3 = sorted(present3 - set(DEFAULT_CATEGORIES3) - {EXCLUDED_MARKER}, key=str.lower)
+    categories3 = [c for c in DEFAULT_CATEGORIES3 if c in present3] + extra3
 
     def build(sub):
         if sub.empty:
@@ -1458,12 +1585,37 @@ def generate_sheet3(df, log_func=None):
     return result
 
 
+def _ab_row_values(row, has_si):
+    """Значения строки АБГ в порядке колонок базовых листов 3/4."""
+    n_val = int(row.get('n', 0))
+    vals = [int(row.get(m, 0)) for m in AB_METRICS]
+    vals += [int(row.get('Total', 0)), n_val, int(row.get('Всего изолятов', 0))]
+    vals += [None if pd.isna(row.get(f'{m}%')) else round(float(row[f'{m}%']), 1)
+             for m in ('S', 'I', 'R')]
+    if has_si:
+        vals.append(None if pd.isna(row.get('S+I%'))
+                    else round(float(row['S+I%']), 1))
+    vals += [None if pd.isna(row.get('Охват%')) else round(float(row['Охват%']), 1),
+             None if pd.isna(row.get('НД%')) else round(float(row['НД%']), 1),
+             str(row.get('Статус', '') or ''),
+             int(row.get('Изолятов до дедуп.', 0))]
+    return vals
+
+
+def _ab_header(has_si):
+    return AB_METRICS + ['Total', 'n', 'Всего изолятов', 'S%', 'I%', 'R%'] + \
+        (['S+I%'] if has_si else []) + ['Охват%', 'НД%', 'Статус', 'Изолятов до дедуп.']
+
+
 def generate_antibiotic_sheet(ab_data, log_func=None, min_n=0):
+    """Лист «3»: блоки по антибиотикам, строки — микроорганизмы."""
     if not ab_data:
         if log_func:
             log_func("Нет данных по антибиотикам для листа 3.")
         return pd.DataFrame()
     min_n = parse_min_significant(min_n)
+    has_si = any('S+I%' in t.columns for t in ab_data.values()
+                 if t is not None and not t.empty)
     all_rows, dropped = [], 0
     for antibiotic, df_ab in ab_data.items():
         if df_ab is None or df_ab.empty:
@@ -1476,22 +1628,11 @@ def generate_antibiotic_sheet(ab_data, log_func=None, min_n=0):
                 dropped += 1
                 continue
             keys = list(idx) if is_multi else [idx]
-            nd_pct = row.get('НД_%', np.nan)
-            vals = [int(row[m]) for m in AB_METRICS]
-            vals += [int(row.get('Total', 0)), n_val, int(row.get('Всего изолятов', 0))]
-            vals += [None if pd.isna(row.get(f'{m}_%')) else round(float(row[f'{m}_%']), 1)
-                     for m in ('S', 'I', 'R')]
-            vals += [None if pd.isna(row.get('Охват_%')) else round(float(row['Охват_%']), 1),
-                     None if pd.isna(nd_pct) else round(float(nd_pct), 1),
-                     str(row.get('Статус', '') or ''),
-                     int(row.get('Изолятов до дедуп.', 0))]
-            body.append(keys + vals)
+            body.append(keys + _ab_row_values(row, has_si))
         if not body:
             continue
         header_keys = (['Микроорганизм', 'Локализация'] if is_multi else ['Микроорганизм'])
-        header = header_keys + AB_METRICS + ['Total', 'n', 'Всего изолятов',
-                                             'S%', 'I%', 'R%', 'Охват%', 'НД%',
-                                             'Статус', 'Изолятов до дедуп.']
+        header = header_keys + _ab_header(has_si)
         all_rows.append([f'Антибиотик: {antibiotic}'])
         all_rows.append(header)
         all_rows.extend(body)
@@ -1503,11 +1644,107 @@ def generate_antibiotic_sheet(ab_data, log_func=None, min_n=0):
     return pd.DataFrame(all_rows)
 
 
-generate_sheet4 = generate_antibiotic_sheet
+generate_sheet4 = generate_antibiotic_sheet  # совместимость со старым API
+
+
+def generate_material_antibiotic_sheet(data, antibiotics, ab_indices,
+                                       log_func=None, min_n=0, *,
+                                       basis=DEFAULT_BASIS, dedup=True):
+    """
+    Лист «4»: антибиотикорезистентность с ГОЛОВНОЙ группировкой по локализации.
+
+    Структура (блочная, как лист 3, но внешний блок — материал):
+        Локализация: Моча (изолятов: N)
+        Антибиотик: Ампициллин
+        Микроорганизм | S | I | R | НД | Total | n | ... | Статус
+        E. coli | ...
+        ...
+        Антибиотик: Цефтриаксон
+        ...
+        Локализация: Кровь (изолятов: N)
+        ...
+
+    Локализации упорядочены по числу изолятов (после дедупликации) по убыванию.
+    Пустые комбинации «материал × антибиотик» не создаются.
+    """
+    log = log_func or (lambda m: None)
+    if data is None or data.empty or not antibiotics:
+        return pd.DataFrame()
+    min_n = parse_min_significant(min_n)
+
+    pos = data[_bool_mask(data['is_positive'])]
+    if 'draw_excluded' in pos.columns:
+        pos = pos[~_bool_mask(pos['draw_excluded'])]
+    if 'category' in pos.columns:
+        pos = pos[~pos['category'].eq(EXCLUDED_MARKER)]
+    if dedup and 'dedup_keep' in pos.columns:
+        pos = pos[_bool_mask(pos['dedup_keep'])]
+    if pos.empty:
+        log("Лист 4: нет положительных изолятов после дедупликации.")
+        return pd.DataFrame()
+
+    # Один расчёт на весь лист: группировка (материал, микроорганизм).
+    src = data.loc[data.index.intersection(pos.index)].copy()
+    src.attrs = dict(data.attrs)
+    # «Изолятов до дедуп.» считаем в разрезе (материал, вид), а не только вида.
+    src.attrs['raw_iso_counts'] = (
+        data[_bool_mask(data['is_positive'])]
+        .groupby(['material_raw', 'organism'], dropna=False).size())
+    ab_mat = compute_ab_data(src, antibiotics, ab_indices,
+                             group_cols=['material_raw', 'organism'],
+                             min_n=0, log_func=log, dedup=False, basis=basis)
+    has_si = any('S+I%' in t.columns for t in ab_mat.values()
+                 if t is not None and not t.empty)
+    header = ['Микроорганизм'] + _ab_header(has_si)
+
+    mat_counts = (pos['material_raw'].map(lambda v: _as_text(v) or 'прочее')
+                  .value_counts())
+    materials = sorted(mat_counts.index, key=lambda m: (-int(mat_counts[m]), str(m).lower()))
+
+    all_rows, dropped, n_blocks = [], 0, 0
+    for mat in materials:
+        mat_blocks = []
+        for ab in antibiotics:
+            t = ab_mat.get(ab)
+            if t is None or t.empty:
+                continue
+            try:
+                sub = t.xs(mat, level=0, drop_level=False)
+            except KeyError:
+                continue
+            body = []
+            for idx, row in sub.iterrows():
+                n_val = int(row.get('n', 0))
+                if min_n > 0 and n_val < min_n:
+                    dropped += 1
+                    continue
+                org = idx[1] if isinstance(idx, tuple) else idx
+                body.append([org] + _ab_row_values(row, has_si))
+            if body:
+                mat_blocks.append((ab, body))
+        if not mat_blocks:
+            continue
+        all_rows.append([f'Локализация: {mat} (изолятов: {int(mat_counts[mat])})'])
+        for ab, body in mat_blocks:
+            all_rows.append([f'Антибиотик: {ab}'])
+            all_rows.append(header)
+            all_rows.extend(body)
+            all_rows.append([])
+            n_blocks += 1
+    while all_rows and all_rows[-1] == []:
+        all_rows.pop()
+    if not all_rows:
+        log("Лист 4: данных для формирования нет.")
+        return pd.DataFrame()
+    if min_n > 0 and dropped:
+        log(f"Лист 4: порог n≥{min_n} — исключено строк {dropped}.")
+    log(f"Лист 4: локализаций {len(materials)}, блоков «антибиотик» {n_blocks}.")
+    return pd.DataFrame(all_rows)
 
 
 def build_wound_sheet5(data, antibiotics, ab_indices, log_func=None):
-    cat = data['material_raw'].map(lambda x: categorize_material(x)[0])
+    cmap = _custom_map_from(data)
+    cat = data['material_raw'].map(lambda x: categorize_material(x, cmap)[0])
     wound = data[cat == 'РАНЫ'].copy()
     wound.attrs = dict(data.attrs)
     if wound.empty:
@@ -1519,15 +1756,16 @@ def build_wound_sheet5(data, antibiotics, ab_indices, log_func=None):
     return generate_antibiotic_sheet(ab_w, log_func=log_func), wound
 
 
-# --------------------------------------------------------------------------- #
-#  7. Конструктор листов
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# 7. Конструктор листов
+# ---------------------------------------------------------------------------
 def prepare_base_table(df_main, data=None):
     base = df_main.copy()
     if data is not None:
+        base.attrs = dict(data.attrs)
         for c in ('organism', 'patient_id', 'clinic', 'material_raw', 'sample_id',
                   'record_type', 'is_positive', 'diagnostic', 'has_ast',
-                  'dedup_keep', 'draw_bucket', 'date'):
+                  'dedup_keep', 'draw_bucket', 'draw_excluded', 'date'):
             if c not in base.columns and c in data.columns:
                 base[c] = data[c].reindex(base.index)
     base = _add_derived(base)
@@ -1623,7 +1861,12 @@ def _sort_key_for_group(col_label):
         order = {name: k for k, name in enumerate(_WEEKDAY_NAMES, start=1)}
         return lambda v: (order.get(str(v), 99),)
     if col_label == 'Номер забора':
-        return lambda v: (99 if str(v) == '4+' else int(re.sub(r'\D', '', str(v)) or 0),)
+        def key(v):
+            s = str(v)
+            if '+' in s:                      # legacy '4+' / '6+'
+                return (99,)
+            return (int(re.sub(r'\D', '', s) or 0),)
+        return key
     return None
 
 
@@ -1633,34 +1876,28 @@ def build_sheet_from_spec(spec, base_df, data, antibiotics, ab_indices, log_func
         dfs, _meta = build_matrix_sheets(spec, base_df, data, antibiotics,
                                          ab_indices, log_func=log_func)
         return next(iter(dfs.values())) if dfs else None
-
     valid = dict(GROUP_FIELDS)
     groups = [g for g in spec.get('groups', []) if g in valid]
     is_total = TOTAL_GROUP_KEY in groups or not groups
     groups = [] if is_total else groups
     group_cols, col_labels = resolve_group_fields(groups)
-
     filtered = apply_spec_filter(base_df, spec)
     ab_src = data.loc[data.index.intersection(filtered.index)].copy()
     ab_src.attrs = dict(data.attrs)
     if filtered.empty:
         log(f"Лист «{spec.get('name')}»: нет данных после фильтра.")
-
     metric_keys = {k for k, _ in METRIC_OPTIONS}
     metrics = [m for m in spec.get('metrics', []) if m == 'ab' or m in metric_keys]
     if not metrics:
         metrics = ['total', 'positive', 'pct_positive']
-
     basis = spec.get('basis', DEFAULT_BASIS)
     dedup = spec.get('dedup', DEFAULT_DEDUP_MODE) != 'off'
     min_n = min_n_from_spec(spec)
-
     frames = []
     if any(m in metric_keys for m in metrics):
         stats = compute_group_stats(filtered, group_cols)
         keep = group_cols + [lbl for k, lbl in METRIC_OPTIONS if k in metrics]
         frames.append(stats[[c for c in keep if c in stats.columns]])
-
     if 'ab' in metrics:
         try:
             ab = compute_ab_group_stats(
@@ -1681,11 +1918,9 @@ def build_sheet_from_spec(spec, base_df, data, antibiotics, ab_indices, log_func
                 frames.append(ab)
         except ValueError as e:
             log(f"Лист «{spec.get('name')}»: {e}")
-
     if not frames:
         log(f"Лист «{spec.get('name')}»: не выбрано ни одной метрики — пропущен.")
         return None
-
     result = frames[0]
     for f in frames[1:]:
         if group_cols:
@@ -1695,14 +1930,12 @@ def build_sheet_from_spec(spec, base_df, data, antibiotics, ab_indices, log_func
                 [result.reset_index(drop=True),
                  f.drop(columns=[c for c in f.columns if c in result.columns],
                         errors='ignore').reset_index(drop=True)], axis=1)
-
     for c in AB_METRICS + ['Total', 'n', 'Всего изолятов']:
         if c in result.columns:
             result[c] = pd.to_numeric(result[c], errors='coerce').fillna(0).astype(int)
     for c in ['S%', 'I%', 'R%', 'S+I%', 'Охват%', 'НД%']:
         if c in result.columns:
             result[c] = pd.to_numeric(result[c], errors='coerce')
-
     result = result.rename(columns=col_labels)
     display_cols = [col_labels[c] for c in group_cols]
     if is_total:
@@ -1713,7 +1946,6 @@ def build_sheet_from_spec(spec, base_df, data, antibiotics, ab_indices, log_func
     ordered = [c for c in METRIC_COLUMN_ORDER if c in other]
     rest = [c for c in other if c not in ordered]
     result = result[display_cols + ordered + rest]
-
     if not is_total:
         sort_specs = []
         if 'year' in group_cols:
@@ -1754,14 +1986,12 @@ def build_sheet_from_spec(spec, base_df, data, antibiotics, ab_indices, log_func
             elif 'Всего проб' in result.columns:
                 result = result.sort_values('Всего проб', ascending=False)
         result = result.reset_index(drop=True)
-
     dropped = 0
     if min_n > 0 and 'n' in result.columns and not is_total:
         before = len(result)
         n = pd.to_numeric(result['n'], errors='coerce')
         result = result[n.isna() | (n >= min_n)].reset_index(drop=True)
         dropped = before - len(result)
-
     desc = 'всё вместе (итог)' if is_total else ', '.join(col_labels[c] for c in group_cols)
     log(f"Лист «{spec.get('name')}»: {len(result)} строк (группировка: {desc})."
         + (f" Порог n≥{min_n}: исключено {dropped}." if min_n and dropped else ''))
@@ -1779,7 +2009,6 @@ def validate_spec(spec, available_antibiotics=None):
     if str(mn_raw).strip() not in ('', 'None'):
         if parse_min_significant(mn_raw) > 1000:
             errors.append("Порог значимости должен быть от 0 до 1000.")
-
     mode = spec.get('mode')
     if mode in _MATRIX_MODE_KEYS:
         abs_list = [a for a in (spec.get('antibiotics') or []) if a and a != AB_ALL_KEY]
@@ -1790,7 +2019,6 @@ def validate_spec(spec, available_antibiotics=None):
             if missing:
                 errors.append("Антибиотики отсутствуют в файле: " + ", ".join(missing[:5]))
         return errors
-
     if mode == COMPARE_CLINICS_KEY:
         raw_abs = spec.get('antibiotics')
         if raw_abs is None:
@@ -1803,7 +2031,6 @@ def validate_spec(spec, available_antibiotics=None):
         if len([c for c in (spec.get('clinics') or []) if c]) < 2:
             errors.append("Для сравнения отметьте минимум две клиники.")
         return errors
-
     metrics = [m for m in spec.get('metrics', [])
                if m == 'ab' or m in {k for k, _ in METRIC_OPTIONS}]
     if 'ab' in metrics:
@@ -1887,9 +2114,9 @@ def load_compare_preset(path):
     }
 
 
-# --------------------------------------------------------------------------- #
-#  8. Матрицы
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# 8. Матрицы
+# ---------------------------------------------------------------------------
 def _s_pct_of_defined(s, i, r):
     det = s + i + r
     return round(s / det * 100, 1) if det else None
@@ -1952,14 +2179,12 @@ def build_matrix_sheets(spec, base_df, data, antibiotics, ab_indices, log_func=N
     row_fields = spec.get('matrix_rows') or (['organism'] if only_org
                                              else ['organism', 'material_raw'])
     row_fields = [f for f in row_fields if f in dict(GROUP_FIELDS)] or ['organism']
-
     wanted = [a for a in (spec.get('antibiotics') or
                           ([spec['antibiotic']] if spec.get('antibiotic') else []))
               if a and a != AB_ALL_KEY]
     selected_abs = [a for a in antibiotics if a in set(wanted)] if wanted else list(antibiotics)
     if not selected_abs:
         raise ValueError("Не выбрано ни одного антибиотика с результатами.")
-
     filtered = apply_spec_filter(base_df, spec)
     pos = filtered[filtered['is_positive']].copy()
     if pos.empty:
@@ -1969,7 +2194,6 @@ def build_matrix_sheets(spec, base_df, data, antibiotics, ab_indices, log_func=N
             pos[f] = ''
         pos[f] = pos[f].fillna('').astype(str).str.strip()
     combos = sorted(set(map(tuple, pos[row_fields].drop_duplicates().values.tolist())))
-
     min_n = parse_min_significant(spec.get('min_n'))
     eff_min_n = max(min_n, 1)
     basis = spec.get('basis', DEFAULT_BASIS)
@@ -1981,7 +2205,6 @@ def build_matrix_sheets(spec, base_df, data, antibiotics, ab_indices, log_func=N
                  if any(cells.get((k, ab)) is not None for ab in selected_abs)]
     if not rows_keys:
         raise ValueError("По выбранным антибиотикам нет данных — измените настройки.")
-
     row_label = 'Микроорганизм' if row_fields == ['organism'] else 'Микроорганизм / материал'
     header = [row_label] + selected_abs
     rows, statuses = [], set()
@@ -1993,7 +2216,6 @@ def build_matrix_sheets(spec, base_df, data, antibiotics, ab_indices, log_func=N
             vals.append(txt)
             statuses.add(st)
         rows.append([lbl] + vals)
-
     name = sanitize_sheet_name(str(spec.get('name', 'Матрица')).strip())[:20] or 'Матрица'
     suffix = '(микробы)' if only_org else '(микр×матер.)'
     sheet_name = sanitize_sheet_name(f'{name} {suffix}')
@@ -2006,9 +2228,9 @@ def build_matrix_sheets(spec, base_df, data, antibiotics, ab_indices, log_func=N
     return {sheet_name: pd.DataFrame([header] + rows)}, meta
 
 
-# --------------------------------------------------------------------------- #
-#  9. Сравнение клиник
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# 9. Сравнение клиник
+# ---------------------------------------------------------------------------
 def _cmp_pct_cols(ws, hdr_row):
     names = {'S%': 'S', 'I%': 'I', 'R%': 'R', 'S+I%': 'S', 'НД%': 'ND'}
     cols = {}
@@ -2101,7 +2323,6 @@ def build_clinic_comparison(spec, base_df, data, antibiotics, ab_indices, log_fu
     min_n = parse_min_significant(spec.get('min_n'), CMP_MIN_SIGNIFICANT)
     basis = spec.get('basis', DEFAULT_BASIS)
     dedup = spec.get('dedup', DEFAULT_DEDUP_MODE) != 'off'
-
     filtered = apply_spec_filter(base_df, spec)
     pos = filtered[filtered['is_positive']].copy()
     if pos.empty:
@@ -2110,13 +2331,11 @@ def build_clinic_comparison(spec, base_df, data, antibiotics, ab_indices, log_fu
     for f in row_fields:
         pos[f] = pos[f].fillna('').astype(str).str.strip()
     combos = sorted(set(map(tuple, pos[row_fields].drop_duplicates().values.tolist())))
-
     pct_keys = ['S%', 'I%', 'R%'] + (['S+I%'] if basis == 'SI' else [])
     header = (['Микроорганизм', 'Локализация'] if len(row_fields) == 2
               else ['Микроорганизм'] if row_fields == ['organism'] else ['Локализация'])
     header += AB_METRICS + ['Total', 'n', 'Всего изолятов'] + pct_keys + ['Охват%']
     ncol = len(header)
-
     blocks, chart_data, totals, defines = [], [], {}, {}
     for ab in selected_abs:
         col_i = _ab_index_for(data, antibiotics, ab_indices, ab)
@@ -2137,7 +2356,6 @@ def build_clinic_comparison(spec, base_df, data, antibiotics, ab_indices, log_fu
                 defines[(ab, cl, lbl)] = int(rv[off + 5])
     if not blocks:
         raise ValueError("По выбранным антибиотикам и клиникам нет определений.")
-
     all_rows, cur_ab = [], None
     for ab, cl, rows_out, total_row in blocks:
         if ab != cur_ab:
@@ -2152,7 +2370,6 @@ def build_clinic_comparison(spec, base_df, data, antibiotics, ab_indices, log_fu
         all_rows.append([''] * ncol)
     while all_rows and all_rows[-1] == [''] * ncol:
         all_rows.pop()
-
     tab_name, matrix_name, org_matrix_name, cdata_name, chart_name = \
         get_compare_sheet_names(spec.get('name', 'Сравнение клиник'))
     result = {tab_name: pd.DataFrame(all_rows)}
@@ -2160,7 +2377,6 @@ def build_clinic_comparison(spec, base_df, data, antibiotics, ab_indices, log_fu
             'matrix_labels': ['Микроорганизм / материал', 'Микроорганизм'],
             'matrix_block_title': 'Матрица сравнения клиник: антибиотики × микроорганизм / материал',
             'org_matrix_block_title': 'Матрица сравнения клиник: антибиотики × микроорганизм'}
-
     s_map, n_map, d_map = {}, {}, {}
     for ab, cl, items in chart_data:
         for lbl, sv, nv in items:
@@ -2227,7 +2443,6 @@ def build_clinic_comparison(spec, base_df, data, antibiotics, ab_indices, log_fu
                       meta['matrix_block_title'], True)
     if mdf is not None:
         result[matrix_name] = mdf
-
     if 'organism' in row_fields:
         osm, onm, odm = {}, {}, {}
         for ab in selected_abs:
@@ -2250,9 +2465,7 @@ def build_clinic_comparison(spec, base_df, data, antibiotics, ab_indices, log_fu
                           meta['org_matrix_block_title'], False)
         if odf is not None:
             result[org_matrix_name] = odf
-
     meta['matrix_statuses'] = statuses
-
     if diff_rows:
         diff_rows.sort(key=lambda t: -t[0])
         top = [r for _, r in diff_rows[:CMP_MAX_DIFF_ROWS]]
@@ -2264,7 +2477,6 @@ def build_clinic_comparison(spec, base_df, data, antibiotics, ab_indices, log_fu
         tail += [pad(r) for r in top]
         all_rows = [list(r) + [''] * (width - len(r)) for r in all_rows] + tail
         result[tab_name] = pd.DataFrame(all_rows)
-
     group_rows = []
     for ab in selected_abs:
         col_i = _ab_index_for(data, antibiotics, ab_indices, ab)
@@ -2320,9 +2532,9 @@ def build_clinic_comparison(spec, base_df, data, antibiotics, ab_indices, log_fu
     return result, meta
 
 
-# --------------------------------------------------------------------------- #
-#  10. Сводка, легенда, самопроверка
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# 10. Сводка, легенда, самопроверка
+# ---------------------------------------------------------------------------
 def legend_ranges():
     out = []
     for i, (th, fg, fc) in enumerate(CMP_SCALES):
@@ -2353,6 +2565,7 @@ def _build_summary(raw_data, sheet2_df):
     rows = [
         ('Файл', meta.get('file', '')),
         ('Сформировано', meta.get('loaded_at', '')),
+        ('Стандарт breakpoints', meta.get('breakpoint_standard', 'не указана')),
         ('Период', f'{dates.min():%d.%m.%Y} — {dates.max():%d.%m.%Y}' if len(dates) else 'нет дат'),
         ('Пациентов (по ИБ)', n_pid),
         ('Пациентов с ростом', pos['patient_id'].nunique()),
@@ -2364,6 +2577,11 @@ def _build_summary(raw_data, sheet2_df):
         ('Изолятов всего', len(pos)),
         ('Изолятов после дедупликации', len(ded)),
         ('Дедупликация', DEDUP_MODES.get(meta.get('dedup_mode', DEFAULT_DEDUP_MODE), '')),
+        ('Заборы учитываются', f'1–{MAX_DRAW_INCLUDED} поштучно; '
+                               f'{DRAW_EXCLUDED_LABEL} исключены'),
+        ('Исключено проб (забор 6+)', meta.get('excluded_draw_samples', 0)),
+        ('Распределение материалов',
+         'пользовательское' if meta.get('custom_categories') else 'по умолчанию'),
         ('Токсин-тестов (не изоляты)',
          int(d['record_type'].isin(['toxin_pos', 'toxin_neg']).sum())
          if 'record_type' in d.columns else 0),
@@ -2375,6 +2593,9 @@ def _build_summary(raw_data, sheet2_df):
         ('Лидеры по выделению (дедуп.)',
          ', '.join(f'{k} ({v})' for k, v in top.items())),
     ]
+    if meta.get('excluded_materials'):
+        rows.append(('Материалы исключены пользователем',
+                     ', '.join(meta['excluded_materials'])))
     if n_person is not None:
         rows.append(('Пациентов (по ФИО, перекрёстно)', n_person))
     return pd.DataFrame(rows, columns=['Показатель', 'Значение'])
@@ -2394,29 +2615,26 @@ def run_invariants(data, df_main, ab_data, sheet2_df, sheet3_dict,
 
     pos = data[data['is_positive']]
     n_untested = _len(untested_df)
-
     if sheet3_dict and 'ВСЕ' in sheet3_dict:
         t = sheet3_dict['ВСЕ']
         row = t[t['Микроорганизм'] == 'ВСЕ']
         if not row.empty:
             s = sum(int(row.iloc[0][f'итого_{b}']) for b in DRAW_BUCKETS)
-            add('Лист 2: 1+2+3+4+ == изоляты', s == len(pos), f'{s} vs {len(pos)}')
+            add(f'Лист 2: сумма заборов 1–{MAX_DRAW_INCLUDED} == изоляты',
+                s == len(pos), f'{s} vs {len(pos)}')
             add('Лист 2: сумма бакетов == «все»',
                 s == int(row.iloc[0]['итого_все']))
-
     if sheet2_df is not None and not sheet2_df.empty and 'sample_id' in data.columns:
         r = sheet2_df[sheet2_df['Категория'] == 'всего']
         if not r.empty:
             add('Лист 1: проб == уникальные sample_id',
                 int(r.iloc[0]['всего проб']) == data['sample_id'].nunique())
-
     bad = 0
     for ab, t in (ab_data or {}).items():
         if t is None or t.empty:
             continue
         bad += int(((t['S'] + t['I'] + t['R']) != t['n']).sum())
     add('АБГ: S+I+R == n во всех блоках', bad == 0, f'{bad} строк')
-
     rsi_cols = [c for c in data.columns if str(c).startswith('RSI::')]
     n_rsi = len(rsi_cols)
     n_empty = sum(1 for c in rsi_cols
@@ -2425,29 +2643,39 @@ def run_invariants(data, df_main, ab_data, sheet2_df, sheet3_dict,
         len(antibiotics) + n_empty >= n_rsi,
         f'{len(antibiotics)} с определениями + {n_empty} без определений ≥ {n_rsi} колонок')
     add('Лист «Не тестировались» заполнен', True, f'{n_untested} записей')
-
     add('Клиники: сумма строк == всего',
         int(data.groupby('clinic').size().sum()) == len(data))
     add('df_main выровнен по индексу с data', df_main.index.equals(data.index))
+    if 'draw_no' in data.columns:
+        over = int((pd.to_numeric(data['draw_no'], errors='coerce')
+                    > MAX_DRAW_INCLUDED).sum())
+        add(f'Заборы {DRAW_EXCLUDED_LABEL} исключены полностью', over == 0,
+            f'{over} строк с номером > {MAX_DRAW_INCLUDED}')
+    if 'category' in data.columns:
+        excl = int(data['category'].eq(EXCLUDED_MARKER).sum())
+        add('Исключённые материалы не участвуют', excl == 0, f'{excl} строк')
     if 'record_type' in data.columns:
         typed = int(data['record_type'].isin(
             ['isolate', 'no_growth', 'toxin_pos', 'toxin_neg']).sum())
         add('Все записи классифицированы', typed == len(data),
             f'{typed} vs {len(data)}')
-
     return pd.DataFrame(res)
 
 
 def _write_raw_sheet(raw_data, writer):
     df = raw_data
+    cmap = _custom_map_from(df)
+    cat = (df['category'] if 'category' in df.columns
+           else df['material_raw'].map(lambda x: categorize_material(x, cmap)[0]))
     out = pd.DataFrame({
         'Клиника': df['clinic'] if 'clinic' in df.columns else DEFAULT_CLINIC_LABEL,
         'Пациент': df['patient_id'],
         'Дата': df['date'].dt.strftime('%d.%m.%Y'),
         'Материал': df['material_raw'],
-        'Категория': df['material_raw'].map(lambda x: categorize_material(x)[0]),
+        'Категория': cat,
         'Микроорганизм': df['organism'],
         'Тип записи': df.get('record_type', ''),
+        'Забор №': df.get('draw_no', ''),
         'Забор': df.get('draw_bucket', ''),
         'Рост': df['is_positive'].map({True: '+', False: 'нет'}),
         'С АБЧ': df['diagnostic'].map({True: 'да', False: 'нет'}),
@@ -2470,14 +2698,14 @@ def _service_frames(data, df_main, ab_data, sheet2, sheet3, antibiotics):
     return issues, untested, checks, rsi
 
 
-# --------------------------------------------------------------------------- #
-#  11. Оформление Excel
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# 11. Оформление Excel
+# ---------------------------------------------------------------------------
 def _sheet_has_blocks(ws, max_scan_rows=6):
     try:
         for r in range(1, min(max_scan_rows, ws.max_row) + 1):
             v = ws.cell(row=r, column=1).value
-            if v and str(v).startswith(('Антибиотик:', 'Клиника:')):
+            if v and str(v).startswith(('Антибиотик:', 'Клиника:', 'Локализация:')):
                 return True
     except Exception:
         pass
@@ -2648,7 +2876,6 @@ def _style_compare_matrix(ws, compare_meta=None, sheet_name=None):
             r = rr
             continue
         r += 1
-
     from openpyxl.styles import Font as _F, PatternFill as _P
     lr = ws.max_row + 2
     ws.cell(row=lr, column=1, value='КАК ЧИТАТЬ МАТРИЦУ (легенда)').font = \
@@ -2820,7 +3047,6 @@ def _add_comparison_charts(ws, log_func=None, data_ws=None):
     from openpyxl.chart.series import SeriesLabel
     from openpyxl.chart.data_source import AxDataSource, StrRef
     from openpyxl.drawing.line import LineProperties
-
     src = data_ws if data_ws is not None else ws
     n_charts, r = 0, 1
     max_row = src.max_row
@@ -2842,7 +3068,6 @@ def _add_comparison_charts(ws, log_func=None, data_ws=None):
         if last_data <= header_row or block_ncols < 2:
             r = last_data + 2
             continue
-
         kept_cols = [cc for cc in range(2, block_ncols + 1)
                      if any(isinstance(src.cell(row=sr, column=cc).value, (int, float))
                             for sr in range(header_row + 1, last_data + 1))]
@@ -2867,7 +3092,6 @@ def _add_comparison_charts(ws, log_func=None, data_ws=None):
         if not final_rows:
             r = last_data + 2
             continue
-
         n_cats = len(compact)
         base = chart_data_end + 3
         chart_data_end = base + len(final_rows)
@@ -2880,7 +3104,6 @@ def _add_comparison_charts(ws, log_func=None, data_ws=None):
                 if sr in vals:
                     src.cell(row=base + 1 + i, column=2 + j, value=vals[sr])
         hdr_r, first_r, last_r = base, base + 1, base + len(final_rows)
-
         chart = BarChart()
         chart.type, chart.grouping = 'col', 'clustered'
         chart.gapWidth, chart.overlap = 80, -20
@@ -2947,16 +3170,16 @@ def _add_comparison_charts(ws, log_func=None, data_ws=None):
 
 
 def _apply_styling(writer, sheet2_df, sheet3_dict, sheet4_df, extra_sheets,
-                   base_sheets=True, skip_sheets=None):
+                   base_sheets=True, skip_sheets=None, sheet5_df=None):
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.formatting.rule import CellIsRule, ColorScaleRule
-
     ACCENT, SOFT, ZEBRA = '1F4E79', 'DCE6F1', 'F5F8FC'
     GOOD, BAD = 'C6EFCE', 'FFC7CE'
     thin = Side(style='thin', color='B8C4D4')
     border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
     zebra = PatternFill('solid', fgColor=ZEBRA)
     section = PatternFill('solid', fgColor=SOFT)
+    location_fill = PatternFill('solid', fgColor=ACCENT)
     skip = set(skip_sheets or ())
 
     def autofit(ws):
@@ -3024,18 +3247,29 @@ def _apply_styling(writer, sheet2_df, sheet3_dict, sheet4_df, extra_sheets,
                 r += 1
         autofit(ws)
 
-    for name in ['3'] + sorted(block_names):
+    for name in ['3', '4'] + sorted(block_names):
         if name not in writer.sheets:
             continue
         if name == '3' and (sheet4_df is None or sheet4_df.empty):
             continue
+        if name == '4' and (sheet5_df is None or sheet5_df.empty):
+            continue
         ws = writer.sheets[name]
         ncols, max_row = ws.max_column, ws.max_row
-        is_compare = name != '3'
+        is_compare = name not in ('3', '4')
         r = 1
         while r <= max_row:
             val = ws.cell(row=r, column=1).value
             sv = str(val) if val is not None else ''
+            if sv.startswith('Локализация:'):
+                # Головной блок листа 4 — материал/локализация.
+                ws.cell(row=r, column=1).font = Font(bold=True, color='FFFFFF', size=12)
+                ws.cell(row=r, column=1).alignment = Alignment(horizontal='left',
+                                                               vertical='center')
+                for c in range(1, ncols + 1):
+                    ws.cell(row=r, column=c).fill = location_fill
+                r += 1
+                continue
             if sv.startswith('Антибиотик:'):
                 ws.cell(row=r, column=1).font = Font(bold=True, color=ACCENT, size=12)
                 ws.cell(row=r, column=1).fill = section
@@ -3055,7 +3289,8 @@ def _apply_styling(writer, sheet2_df, sheet3_dict, sheet4_df, extra_sheets,
                 k, s_col = 0, None
                 while rr <= max_row:
                     v = ws.cell(row=rr, column=1).value
-                    if v in (None, '') or str(v).startswith(('Антибиотик:', 'Клиника:', 'ТОП РАЗЛИЧИЙ')):
+                    if v in (None, '') or str(v).startswith(('Антибиотик:', 'Клиника:',
+                                                             'Локализация:', 'ТОП РАЗЛИЧИЙ')):
                         break
                     for c in range(1, ncols + 1):
                         cell = ws.cell(row=rr, column=c)
@@ -3102,7 +3337,7 @@ def save_to_excel(sheet2_df, sheet3_dict, sheet4_df, output_file,
                   log_func=None, styled=False, raw_data=None, wound_data=None,
                   user_sheets=None, base_sheets=True, chart_sheets=None,
                   compare_meta=None, issues_df=None, untested_df=None,
-                  checks_df=None, rsi_df=None):
+                  checks_df=None, rsi_df=None, sheet5_df=None):
     log = log_func or (lambda m: None)
     log(f"Сохранение в {output_file}...")
     dirname = os.path.dirname(os.path.abspath(output_file))
@@ -3135,12 +3370,12 @@ def save_to_excel(sheet2_df, sheet3_dict, sheet4_df, output_file,
                 pd.DataFrame(rows).to_excel(writer, sheet_name='2', index=False, header=False)
             if sheet4_df is not None and not sheet4_df.empty:
                 sheet4_df.to_excel(writer, sheet_name='3', index=False, header=False)
-
+            if sheet5_df is not None and not sheet5_df.empty:
+                sheet5_df.to_excel(writer, sheet_name='4', index=False, header=False)
         chart_names = {key(n) for n in user_sheets if n.endswith('(графики)')}
         chart_names |= {key(n) for n in chart_sheets}
         matrix_names = {key(n) for n in user_sheets if is_matrix(n)}
         plain = chart_names | matrix_names
-
         for name, df_sheet in user_sheets.items():
             k = key(name)
             if k in chart_names and (df_sheet is None or df_sheet.empty):
@@ -3149,7 +3384,6 @@ def save_to_excel(sheet2_df, sheet3_dict, sheet4_df, output_file,
             if df_sheet is None:
                 continue
             df_sheet.to_excel(writer, sheet_name=k, index=False, header=(k not in plain))
-
         extra = list(user_sheets.keys())
         if styled:
             summary = _build_summary(raw_data, sheet2_df) if base_sheets else None
@@ -3178,11 +3412,11 @@ def save_to_excel(sheet2_df, sheet3_dict, sheet4_df, output_file,
                 extra.append('Проверки')
             _apply_styling(writer, sheet2_df, sheet3_dict, sheet4_df, extra,
                            base_sheets=base_sheets,
-                           skip_sheets={key(n) for n in chart_names} | matrix_names)
+                           skip_sheets={key(n) for n in chart_names} | matrix_names,
+                           sheet5_df=sheet5_df)
         else:
             for sheetname, ws in writer.sheets.items():
                 _autofit_sheet(ws)
-
         for name in chart_sheets:
             ws_charts = writer.sheets.get(key(name))
             if ws_charts is None:
@@ -3203,31 +3437,33 @@ def save_to_excel(sheet2_df, sheet3_dict, sheet4_df, output_file,
                 _style_compare_chart_sheet(ws_charts)
             _add_comparison_charts(ws_charts, log_func=log_func,
                                    data_ws=writer.sheets.get(data_name) if data_name else None)
-
         for nm in matrix_names:
             if nm in writer.sheets:
                 _style_compare_matrix(writer.sheets[nm], compare_meta, sheet_name=nm)
         for nm in writer.sheets:
             if nm.endswith('(матрица)') or nm.endswith('(матрица-микробы)'):
                 _style_compare_matrix(writer.sheets[nm], compare_meta, sheet_name=nm)
-
     log("Сохранение завершено.")
 
 
-# --------------------------------------------------------------------------- #
-#  12. Пайплайны
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# 12. Пайплайны
+# ---------------------------------------------------------------------------
 def run_pipeline(input_path, output_path, styled=True, log_func=None, extra_sheets=None,
                  clinic=None, preloaded=None, base_sheets=True, global_min_n=None,
                  *, dedup_mode=DEFAULT_DEDUP_MODE, dedup_days=14,
-                 basis=DEFAULT_BASIS, breakpoint_standard='не указана'):
+                 basis=DEFAULT_BASIS, breakpoint_standard='не указана',
+                 custom_mapping=None):
     log = log_func or (lambda m: None)
     if preloaded is not None:
         df_main, ab_data, data, antibiotics, ab_indices = preloaded
+        # Карта категорий «путешествует» вместе с данными.
+        custom_mapping = (data.attrs or {}).get('custom_categories') or custom_mapping
     else:
         df_main, ab_data, data, antibiotics, ab_indices = load_data(
             input_path, log_func=log_func, dedup_mode=dedup_mode,
-            dedup_days=dedup_days, breakpoint_standard=breakpoint_standard)
+            dedup_days=dedup_days, breakpoint_standard=breakpoint_standard,
+            custom_mapping=custom_mapping)
 
     cmp_state = dict(data=data, antibiotics=antibiotics, ab_indices=ab_indices,
                      base=prepare_base_table(df_main, data))
@@ -3237,26 +3473,36 @@ def run_pipeline(input_path, output_path, styled=True, log_func=None, extra_shee
             data.copy(), antibiotics, ab_indices, clinic)
         df_main = df_main[df_main['clinic'].astype(str).str.strip() == str(clinic).strip()]
         df_main.attrs = dict(data.attrs)
-        ab_data = compute_ab_data(data, antibiotics, ab_indices, group_cols=['organism'])
+        ab_data = compute_ab_data(data, antibiotics, ab_indices,
+                                  group_cols=['organism'], basis=basis)
         log(f"Фильтр по клинике «{clinic}»: {before} строк → {len(data)}.")
         if data.empty:
             raise ValueError(f"Клиника «{clinic}» не найдена в исходном файле.")
+    elif basis != DEFAULT_BASIS:
+        ab_data = compute_ab_data(data, antibiotics, ab_indices,
+                                  group_cols=['organism'], basis=basis)
 
     if base_sheets:
-        log("Формирование листа 1 (посевы по категориям и заборам)...")
-        sheet2 = generate_sheet2(df_main, log_func=log_func)
-        log("Формирование листа 2 (микроорганизмы по заборам)...")
-        sheet3 = generate_sheet3(df_main, log_func=log_func)
-        log("Формирование листа 3 (антибиотикорезистентность)...")
+        log("Формирование листа 1 (посевы по категориям и заборам 1–5)...")
+        sheet2 = generate_sheet2(df_main, log_func=log_func,
+                                 custom_mapping=custom_mapping)
+        log("Формирование листа 2 (микроорганизмы по заборам 1–5)...")
+        sheet3 = generate_sheet3(df_main, log_func=log_func,
+                                 custom_mapping=custom_mapping)
+        log("Формирование листа 3 (антибиотикорезистентность по микроорганизмам)...")
         sheet4 = generate_antibiotic_sheet(ab_data, log_func=log_func,
                                            min_n=(global_min_n or 0))
+        log("Формирование листа 4 (антибиотикорезистентность по локализациям)...")
+        sheet5 = generate_material_antibiotic_sheet(
+            data, antibiotics, ab_indices, log_func=log_func,
+            min_n=(global_min_n or 0), basis=basis)
     else:
-        sheet2, sheet3, sheet4 = pd.DataFrame(), {}, pd.DataFrame()
+        sheet2, sheet3, sheet4, sheet5 = pd.DataFrame(), {}, pd.DataFrame(), pd.DataFrame()
 
     built, cmp_meta_all = {}, {'matrix_statuses': set()}
     if extra_sheets:
         base = prepare_base_table(df_main, data)
-        used = set(RESERVED_SHEETS) | ({'1', '2', '3'} if base_sheets else set())
+        used = set(RESERVED_SHEETS)
         for n, spec in enumerate(extra_sheets, start=1):
             errs = validate_spec(spec, available_antibiotics=antibiotics)
             if errs:
@@ -3306,13 +3552,13 @@ def run_pipeline(input_path, output_path, styled=True, log_func=None, extra_shee
                   raw_data=data, user_sheets=built, base_sheets=base_sheets,
                   chart_sheets={k: v for k, v in built.items() if k.endswith('(графики)')},
                   compare_meta=cmp_meta_all, issues_df=issues, untested_df=untested,
-                  checks_df=checks, rsi_df=rsi)
+                  checks_df=checks, rsi_df=rsi, sheet5_df=sheet5)
     bad = int((checks['Результат'] == 'ОШИБКА').sum()) if not checks.empty else 0
     log("Все инварианты выполнены (лист «Проверки»)." if bad == 0 else
         f"ВНИМАНИЕ: нарушений инвариантов — {bad} (лист «Проверки»).")
     log("Обработка успешно завершена!")
     return dict(df_main=df_main, ab_data=ab_data, sheet2=sheet2, sheet3=sheet3,
-                sheet4=sheet4, user_sheets=built, violations=bad)
+                sheet4=sheet4, sheet5=sheet5, user_sheets=built, violations=bad)
 
 
 def make_per_clinic_output_path(output_path, clinic):
@@ -3324,10 +3570,12 @@ def make_per_clinic_output_path(output_path, clinic):
 def run_pipeline_multi_clinic(input_path, output_path, styled=True, log_func=None,
                               extra_sheets=None, clinics=None, global_min_n=None,
                               *, dedup_mode=DEFAULT_DEDUP_MODE, dedup_days=14,
-                              basis=DEFAULT_BASIS, breakpoint_standard='не указана'):
+                              basis=DEFAULT_BASIS, breakpoint_standard='не указана',
+                              custom_mapping=None):
     log = log_func or (lambda m: None)
     preloaded = load_data(input_path, log_func=log_func, dedup_mode=dedup_mode,
-                          dedup_days=dedup_days, breakpoint_standard=breakpoint_standard)
+                          dedup_days=dedup_days, breakpoint_standard=breakpoint_standard,
+                          custom_mapping=custom_mapping)
     data = preloaded[2]
     if clinics is None:
         clinics = _clinic_codes(data)
@@ -3335,7 +3583,8 @@ def run_pipeline_multi_clinic(input_path, output_path, styled=True, log_func=Non
         log("Клиники не обнаружены — обработка одной общей выборкой.")
         run_pipeline(input_path, output_path, styled=styled, log_func=log_func,
                      extra_sheets=extra_sheets, global_min_n=global_min_n,
-                     preloaded=preloaded, dedup_mode=dedup_mode, basis=basis)
+                     preloaded=preloaded, dedup_mode=dedup_mode, dedup_days=dedup_days,
+                     basis=basis, custom_mapping=custom_mapping)
         return {DEFAULT_CLINIC_LABEL: output_path}
     results = {}
     log(f"Режим «{ALL_CLINICS_LABEL}»: файлов будет создано — {len(clinics)}.")
@@ -3344,7 +3593,9 @@ def run_pipeline_multi_clinic(input_path, output_path, styled=True, log_func=Non
         log(f"— Клиника {cl}: {os.path.basename(path)}")
         run_pipeline(input_path, path, styled=styled, log_func=log_func,
                      extra_sheets=extra_sheets, clinic=cl, preloaded=preloaded,
-                     global_min_n=global_min_n, dedup_mode=dedup_mode, basis=basis)
+                     global_min_n=global_min_n, dedup_mode=dedup_mode,
+                     dedup_days=dedup_days, basis=basis,
+                     custom_mapping=custom_mapping)
         results[cl] = path
     log(f"Готово: создано {len(results)} файлов.")
     return results
@@ -3352,13 +3603,15 @@ def run_pipeline_multi_clinic(input_path, output_path, styled=True, log_func=Non
 
 def run_clinic_comparison(input_path, output_path, spec, styled=True, log_func=None,
                           global_min_n=None, *, preloaded=None,
-                          dedup_mode=DEFAULT_DEDUP_MODE, basis=DEFAULT_BASIS):
+                          dedup_mode=DEFAULT_DEDUP_MODE, basis=DEFAULT_BASIS,
+                          custom_mapping=None):
     log = log_func or (lambda m: None)
     if preloaded is not None:
         df_main, ab_data, data, antibiotics, ab_indices = preloaded
     else:
         df_main, ab_data, data, antibiotics, ab_indices = load_data(
-            input_path, log_func=log_func, dedup_mode=dedup_mode)
+            input_path, log_func=log_func, dedup_mode=dedup_mode,
+            custom_mapping=custom_mapping)
     known = _clinic_codes(data)
     valid = [c for c in (spec.get('clinics') or []) if c in known]
     if len(valid) < 2 and len(known) >= 2:
@@ -3386,7 +3639,8 @@ def run_clinic_comparison(input_path, output_path, spec, styled=True, log_func=N
     return built
 
 
-def _pdf_fallback(input_path, output_path, clinic=None, log_func=None):
+def _pdf_fallback(input_path, output_path, clinic=None, log_func=None,
+                  custom_mapping=None):
     try:
         import matplotlib
         matplotlib.use('Agg')
@@ -3395,7 +3649,8 @@ def _pdf_fallback(input_path, output_path, clinic=None, log_func=None):
     except ImportError as e:
         raise RuntimeError("Для PDF нужен модуль matplotlib: pip install matplotlib") from e
     log = log_func or (lambda m: None)
-    df_main, ab_data, data, antibiotics, ab_indices = load_data(input_path, log_func=log)
+    df_main, ab_data, data, antibiotics, ab_indices = load_data(
+        input_path, log_func=log, custom_mapping=custom_mapping)
     if clinic:
         data, antibiotics, ab_indices = filter_data_by_clinic(data, antibiotics, ab_indices, clinic)
         df_main = df_main[df_main['clinic'] == clinic]
@@ -3434,11 +3689,19 @@ def _pdf_fallback(input_path, output_path, clinic=None, log_func=None):
 
 def run_pdf_report(input_path, output_path, clinic=None, log_func=None,
                    min_n=None, dedup_mode=None, breakpoint_standard=None,
-                   preloaded=None):
+                   preloaded=None, custom_mapping=None):
+    # Пользовательская карта категорий применяется на этапе загрузки;
+    # pdf_report читает колонку 'category' из уже загруженных данных.
+    if preloaded is None and custom_mapping is not None:
+        preloaded = load_data(input_path, log_func=log_func,
+                              dedup_mode=dedup_mode or DEFAULT_DEDUP_MODE,
+                              breakpoint_standard=breakpoint_standard or 'не указана',
+                              custom_mapping=custom_mapping)
     try:
         from pdf_report import generate_pdf_report
     except ImportError:
-        return _pdf_fallback(input_path, output_path, clinic=clinic, log_func=log_func)
+        return _pdf_fallback(input_path, output_path, clinic=clinic,
+                             log_func=log_func, custom_mapping=custom_mapping)
     return generate_pdf_report(input_path, output_path, clinic=clinic,
                                log_func=log_func, min_n=min_n,
                                dedup_mode=dedup_mode,

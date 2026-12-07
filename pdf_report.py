@@ -3,27 +3,32 @@
 # SIRSTAT — анализ антибиотикорезистентности и эпидемиологии посевов
 # Copyright (c) 2026 [Коршунов Константин Сергеевич / Kroshkos]
 # Все права защищены.
+#
+# Это программное обеспечение является интеллектуальной собственностью автора.
+# Использование регулируется Лицензионным соглашением SIRSTAT v1.0 (файл LICENSE).
+# Коммерческое использование ЗАПРЕЩЕНО без письменного разрешения автора.
+# По вопросам лицензирования: liot_public@mail.ru
 # =============================================================================
 """
-pdf_report.py — PDF-отчёт для руководителя (SIRSTAT). A4, альбомная.
+pdf_report.py — PDF-отчёт для руководителя (SIRSTAT). A4, альбомная, 8 страниц.
 
 v10 — исправления вёрстки и семантики:
-  1. перенос текста считается из геометрии (_chars_for_width), а не «на глаз» —
-     «Общий вывод», блоки выводов и страница «Методика» больше не выходят
-     за границы страницы;
-  2. круговая диаграмма: линии-выноски убраны (они пересекались у узких долей),
-     вместо них — цветовой ключ-таблица с полными названиями, количеством
-     и долей; проценты дублируются внутри широких секторов;
-  3. стр. 5 «Резистентность» рисует R% (а не S%): у худших возбудителей S=0,
-     из-за чего все полосы были нулевой длины и диаграмма выглядела пустой;
-  4. стр. 7: вместо трёх узких полос на клинику — одна составная S/I/R
-     высотой 0.62, подписи помещаются; n вынесен за полосу;
-  5. у всех горизонтальных полос есть фоновая «дорожка» — значение 0 видно.
+  • перенос текста считается из геометрии (_chars_for_width), а не «на глаз»;
+  • круговая диаграмма: линии-выноски убраны, вместо них цветовой ключ-таблица;
+  • стр. 5 «Резистентность» рисует R% (а не S%);
+  • стр. 7: одна составная полоса S/I/R на клинику, n вынесен за полосу;
+  • у всех горизонтальных полос есть фоновая «дорожка» — значение 0 видно.
 
-Сохранено: карточки KPI, «Общий вывод», перенос длинных названий, n на стр. 3,
-порог n из GUI, знаменатель n = S+I+R, страница «Методика».
+v11 — изменения по итогам предварительной презентации:
+  1. Заборы: учитываются 1-й…5-й поштучно, пробы 6+ исключены ядром при загрузке.
+     PDF дополнительно защищается от них сам и показывает факт исключения
+     в «Сводке», «Качестве исходных данных» и на странице «Методика».
+  2. Категории материалов могут быть заданы пользователем. Карта читается из
+     data.attrs['custom_categories'] (или из параметра custom_mapping),
+     материалы с меткой EXCLUDED_MARKER не участвуют в расчётах.
+  3. Страница «Методика» получила два новых блока («Заборы материала» и
+     «Категории материалов»); вёрстка страницы стала адаптивной по числу блоков.
 """
-
 from __future__ import annotations
 
 import math
@@ -57,7 +62,7 @@ except Exception:                                        # pragma: no cover
         except Exception:
             return default
 
-    def categorize_material(m):
+    def categorize_material(m, custom_mapping=None):
         s = str(m).lower()
         if any(k in s for k in ('ликвор', 'спинномозг', 'цереброспин')):
             return 'жидкость цереброспинальная', 'церебр'
@@ -77,10 +82,17 @@ except Exception:                                        # pragma: no cover
             return 'РАНЫ', 'раны'
         return 'другие', 'другие'
 
+# --- новые константы ядра v11: мягкий импорт ---------------------------------
+try:
+    from app_core import MAX_DRAW_INCLUDED, EXCLUDED_MARKER
+except ImportError:                                      # pragma: no cover
+    MAX_DRAW_INCLUDED = 5
+    EXCLUDED_MARKER = '__EXCLUDED__'
 
-# --------------------------------------------------------------------------- #
-#  Оформление
-# --------------------------------------------------------------------------- #
+
+# ---------------------------------------------------------------------------
+# Оформление
+# ---------------------------------------------------------------------------
 DPI = 150
 PAGE_W, PAGE_H = 11.69, 8.27
 
@@ -112,9 +124,9 @@ def _setup_fonts():
     plt.rcParams['figure.autolayout'] = False
 
 
-# --------------------------------------------------------------------------- #
-#  Геометрия текста — основа всех переносов
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Геометрия текста — основа всех переносов
+# ---------------------------------------------------------------------------
 def _chars_for_width(frac_width, fontsize, factor=CYR_WIDTH):
     """Сколько знаков влезает в долю ширины страницы при данном кегле."""
     pts = max(frac_width, 0.01) * PAGE_W * 72.0
@@ -157,6 +169,11 @@ def _pct(num, den):
     return round(num / den * 100, 1) if den else 0.0
 
 
+def _bool(s):
+    """Булева маска без NA."""
+    return s.fillna(False).astype(bool)
+
+
 def _clean_axes(ax, grid_axis='x'):
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
@@ -165,7 +182,7 @@ def _clean_axes(ax, grid_axis='x'):
     ax.tick_params(colors=MUTED, length=3)
     if grid_axis:
         ax.grid(axis=grid_axis, color=HAIRLINE, linestyle='-', linewidth=0.7)
-    ax.set_axisbelow(True)
+        ax.set_axisbelow(True)
 
 
 def _new_figure():
@@ -235,65 +252,127 @@ def _r_heat(v):
     return "#D1FAE5"
 
 
-# --------------------------------------------------------------------------- #
-#  Нормализованный RSI
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Нормализованный RSI
+# ---------------------------------------------------------------------------
 def _rsi_columns(df, antibiotics):
     return [(ab, f'RSI::{ab}') for ab in antibiotics
             if f'RSI::{ab}' in df.columns]
 
 
 def _sir(frame, rsi_cols):
-    s = i_ = r = 0
-    for _ab, col in rsi_cols:
+    s = i = r = 0
+    for ab, col in rsi_cols:
         vc = frame[col].value_counts()
         s += int(vc.get('S', 0))
-        i_ += int(vc.get('I', 0))
+        i += int(vc.get('I', 0))
         r += int(vc.get('R', 0))
-    return s, i_, r
+    return s, i, r
 
 
-def _sir_row(s, i_, r):
-    n = s + i_ + r
-    return {'S': s, 'I': i_, 'R': r, 'n': n,
-            'S%': _pct(s, n), 'I%': _pct(i_, n), 'R%': _pct(r, n)}
+def _sir_row(s, i, r):
+    n = s + i + r
+    return {'S': s, 'I': i, 'R': r, 'n': n,
+            'S%': _pct(s, n), 'I%': _pct(i, n), 'R%': _pct(r, n)}
 
 
-# --------------------------------------------------------------------------- #
-#  Агрегация
-# --------------------------------------------------------------------------- #
-def _compute_report_data(data, antibiotics, ab_indices, min_n=0):
+# ---------------------------------------------------------------------------
+# Пользовательские категории и отсечение заборов 6+
+# ---------------------------------------------------------------------------
+def _custom_map(df, custom_mapping=None):
+    """Карта категорий: явный параметр или attrs датафрейма."""
+    if custom_mapping is not None:
+        return custom_mapping
+    return (getattr(df, 'attrs', None) or {}).get('custom_categories')
+
+
+def _categorize(material, custom_mapping=None):
+    """categorize_material с картой, если ядро её поддерживает."""
+    if custom_mapping:
+        try:
+            return categorize_material(material, custom_mapping)
+        except TypeError:
+            pass
+    return categorize_material(material)
+
+
+def _included_frame(df):
+    """Защита: без заборов 6+ и без материалов, исключённых пользователем."""
+    out = df
+    if 'draw_excluded' in out.columns:
+        out = out[~_bool(out['draw_excluded'])]
+    elif 'draw_no' in out.columns:
+        out = out[pd.to_numeric(out['draw_no'], errors='coerce')
+                  .fillna(1) <= MAX_DRAW_INCLUDED]
+    if 'category' in out.columns:
+        out = out[~out['category'].astype(str).eq(EXCLUDED_MARKER)]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Агрегация
+# ---------------------------------------------------------------------------
+def _empty_report(report, message):
+    report.update(
+        period='нет данных', neg_samples=0,
+        kpi={'Пациентов': 0, 'Проб всего': 0, 'Проб с ростом': 0,
+             '% положительных': 0.0, 'Изолятов': 0,
+             'Изолятов (дедуп.)': 0, 'С АБЧ': 0, '% с АБЧ': 0.0},
+        categories=pd.Series(dtype='int64'),
+        top_materials=pd.Series(dtype='int64'),
+        top_organisms=pd.DataFrame(), ab_worst=pd.DataFrame(),
+        ab_best=pd.DataFrame(), ab_all=pd.DataFrame(),
+        org_worst=pd.DataFrame(), monthly=pd.DataFrame(),
+        clinics=pd.DataFrame(), org_eff_min=max(report.get('min_n', 0), 1),
+        quality={})
+    report.setdefault('draws', {'max': MAX_DRAW_INCLUDED,
+                                'excluded_samples': 0, 'excluded_rows': 0})
+    report.setdefault('materials_custom', False)
+    report.setdefault('excluded_materials', [])
+    report['bullets'] = [('info', message)]
+    report['overall'] = message
+    return report
+
+
+def _compute_report_data(data, antibiotics, ab_indices, min_n=0,
+                         custom_mapping=None):
     report = {'min_n': int(min_n)}
     attrs = getattr(data, 'attrs', {}) or {}
     report['meta'] = attrs.get('meta', {})
     meta = report['meta']
 
+    cmap = _custom_map(data, custom_mapping)
+    report['draws'] = {
+        'max': MAX_DRAW_INCLUDED,
+        'excluded_samples': int(meta.get('excluded_draw_samples', 0) or 0),
+        'excluded_rows': int(meta.get('excluded_draw_rows', 0) or 0),
+    }
+    report['materials_custom'] = bool(meta.get('custom_categories') or cmap)
+    report['excluded_materials'] = [str(m) for m in
+                                    (meta.get('excluded_materials') or [])]
+
     if data is None or len(data) == 0:
-        report.update(
-            period='нет данных', neg_samples=0,
-            kpi={'Пациентов': 0, 'Проб всего': 0, 'Проб с ростом': 0,
-                 '% положительных': 0.0, 'Изолятов': 0,
-                 'Изолятов (дедуп.)': 0, 'С АБЧ': 0, '% с АБЧ': 0.0},
-            categories=pd.Series(dtype='int64'),
-            top_materials=pd.Series(dtype='int64'),
-            top_organisms=pd.DataFrame(), ab_worst=pd.DataFrame(),
-            ab_best=pd.DataFrame(), ab_all=pd.DataFrame(),
-            org_worst=pd.DataFrame(), monthly=pd.DataFrame(),
-            clinics=pd.DataFrame(), quality={})
-        report['bullets'] = [('info', 'Данные отсутствуют.')]
-        report['overall'] = 'Отчёт не может быть сформирован: нет записей.'
-        return report
+        return _empty_report(report, 'Отчёт не может быть сформирован: нет записей.')
 
     df = data.copy()
+    df.attrs = dict(attrs)
     if 'category' not in df.columns:
-        df['category'] = df['material_raw'].map(lambda x: categorize_material(x)[0])
+        df['category'] = df['material_raw'].map(lambda x: _categorize(x, cmap)[0])
 
-    pos_all = df[df['is_positive']]
-    keep = pos_all['dedup_keep'] if 'dedup_keep' in pos_all.columns \
+    # заборы 6+ и исключённые материалы не участвуют ни в одном агрегате
+    df = _included_frame(df)
+    if df.empty:
+        return _empty_report(
+            report,
+            'После исключения заборов '
+            f'{MAX_DRAW_INCLUDED + 1}+ и отмеченных материалов данных не осталось.')
+
+    pos_all = df[_bool(df['is_positive'])]
+    keep = _bool(pos_all['dedup_keep']) if 'dedup_keep' in pos_all.columns \
         else pd.Series(True, index=pos_all.index)
-    pos = pos_all[keep.astype(bool)]
-    rsi_cols = _rsi_columns(df, antibiotics)
+    pos = pos_all[keep]
 
+    rsi_cols = _rsi_columns(df, antibiotics)
     dates = df['date'].dropna()
     report['period'] = (f"{dates.min():%d.%m.%Y} — {dates.max():%d.%m.%Y}"
                         if len(dates) else 'период не определён')
@@ -326,12 +405,13 @@ def _compute_report_data(data, antibiotics, ab_indices, min_n=0):
     rows = []
     total_iso = len(pos)
     for org, g in pos.groupby('organism'):
-        s, i_, r = _sir(g, rsi_cols)
+        s, i, r = _sir(g, rsi_cols)
         rows.append({'organism': str(org), 'count': len(g),
-                     'share': _pct(len(g), total_iso), **_sir_row(s, i_, r)})
+                     'share': _pct(len(g), total_iso), **_sir_row(s, i, r)})
     org_df = pd.DataFrame(rows)
     report['top_organisms'] = (org_df.sort_values('count', ascending=False).head(15)
                                if not org_df.empty else pd.DataFrame())
+
     # ранжирование «худших» — только по значимым строкам, минимум 1 определение
     eff = max(int(min_n), 1)
     sig_org = org_df[org_df['n'] >= eff] if not org_df.empty else org_df
@@ -341,10 +421,10 @@ def _compute_report_data(data, antibiotics, ab_indices, min_n=0):
 
     rows = []
     for ab, col in rsi_cols:
-        s, i_, r = _sir(pos, [(ab, col)])
-        if s + i_ + r == 0:
+        s, i, r = _sir(pos, [(ab, col)])
+        if s + i + r == 0:
             continue
-        rows.append({'antibiotic': ab, **_sir_row(s, i_, r)})
+        rows.append({'antibiotic': ab, **_sir_row(s, i, r)})
     ab_df = pd.DataFrame(rows)
     ab_sig = ab_df[ab_df['n'] >= eff] if not ab_df.empty else ab_df
     report['ab_worst'] = ab_sig.sort_values(['S%', 'n'], ascending=[True, False]).head(10) \
@@ -359,16 +439,16 @@ def _compute_report_data(data, antibiotics, ab_indices, min_n=0):
         tmp['_ym'] = tmp['date'].dt.to_period('M')
         all_m = tmp.groupby('_ym')['sample_id'].nunique() if has_sid \
             else tmp.groupby('_ym').size()
-        p = tmp[tmp['is_positive']].copy()
-        p_ast = p[p['dedup_keep'].astype(bool)] if 'dedup_keep' in p.columns else p
+        p = tmp[_bool(tmp['is_positive'])].copy()
+        p_ast = p[_bool(p['dedup_keep'])] if 'dedup_keep' in p.columns else p
         rows = []
         for ym, g in p.groupby('_ym'):
             ga = p_ast[p_ast['_ym'] == ym]
-            s, i_, r = _sir(ga, rsi_cols)
+            s, i, r = _sir(ga, rsi_cols)
             tot = int(all_m.get(ym, 0))
             grow = int(g['sample_id'].nunique()) if has_sid else len(g)
             rows.append({'ym_str': str(ym), 'isolates': len(g),
-                         'pos%': _pct(grow, tot), **_sir_row(s, i_, r)})
+                         'pos%': _pct(grow, tot), **_sir_row(s, i, r)})
         monthly = pd.DataFrame(rows).sort_values('ym_str').tail(14)
     report['monthly'] = monthly
 
@@ -380,8 +460,8 @@ def _compute_report_data(data, antibiotics, ab_indices, min_n=0):
             sub = pos[pos['clinic'].astype(str).str.strip() == cl]
             if sub.empty:
                 continue
-            s, i_, r = _sir(sub, rsi_cols)
-            rows.append({'clinic': cl, 'isolates': len(sub), **_sir_row(s, i_, r)})
+            s, i, r = _sir(sub, rsi_cols)
+            rows.append({'clinic': cl, 'isolates': len(sub), **_sir_row(s, i, r)})
         cdf = pd.DataFrame(rows)
         if not cdf.empty:
             cdf = cdf[cdf['n'] >= eff]
@@ -396,15 +476,22 @@ def _compute_report_data(data, antibiotics, ab_indices, min_n=0):
         'Токсин-тестов': int(df['record_type'].isin(['toxin_pos', 'toxin_neg']).sum())
         if 'record_type' in df.columns else 0,
         'Дедупликация': DEDUP_MODES.get(meta.get('dedup_mode', ''), 'по настройке загрузки'),
+        'Заборы учитываются': f'1–{MAX_DRAW_INCLUDED} поштучно',
+        'Исключено проб (забор 6+)': report['draws']['excluded_samples'],
+        'Распределение материалов':
+            'пользовательское' if report['materials_custom'] else 'по умолчанию',
+        'Материалов исключено пользователем': len(report['excluded_materials']),
+        'Титр в исходнике': 'есть' if meta.get('titre_available') else 'нет',
     }
+
     report['bullets'] = _build_bullets(report)
     report['overall'] = _build_overall(report)
     return report
 
 
-# --------------------------------------------------------------------------- #
-#  Выводы
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Выводы
+# ---------------------------------------------------------------------------
 def _build_bullets(report):
     out = []
     k, mn = report['kpi'], report['min_n']
@@ -416,6 +503,18 @@ def _build_bullets(report):
                 f"Выделено {k['Изолятов']} изолятов, после дедупликации — "
                 f"{k['Изолятов (дедуп.)']}; АБЧ есть у {k['С АБЧ']} "
                 f"({k['% с АБЧ']}%)."))
+
+    draws = report.get('draws', {})
+    if draws.get('excluded_samples'):
+        out.append(('info',
+                    f"Учитываются заборы 1–{draws.get('max', MAX_DRAW_INCLUDED)}; "
+                    f"проб с номером {MAX_DRAW_INCLUDED + 1}+ исключено: "
+                    f"{draws['excluded_samples']}."))
+    if report.get('materials_custom'):
+        n_excl = len(report.get('excluded_materials') or [])
+        out.append(('info',
+                    'Категории материалов заданы пользователем'
+                    + (f'; исключено материалов: {n_excl}.' if n_excl else '.')))
 
     ab_all = report.get('ab_all', pd.DataFrame())
     if not ab_all.empty:
@@ -454,6 +553,7 @@ def _build_bullets(report):
         out.append(('info',
                     f"{q['Препаратов без определений']} препаратов без определений — "
                     f"лист «Не тестировались»."))
+
     m = report['monthly']
     if not m.empty:
         low = int((m['n'] < max(mn, CLSI_MIN_N)).sum())
@@ -479,14 +579,15 @@ def _build_overall(report):
     cl = report['clinics']
     if not cl.empty and len(cl) >= 2:
         parts.append("Клиники различаются по устойчивости — см. стр. 7.")
-    parts.append(f"Проценты от n = S+I+R; порог n ≥ {report['min_n']}.  "
-                f"Интерпретация S/I/R выполнена лабораторной системой (LIS). ")
+    parts.append(f"Проценты от n = S+I+R; порог n ≥ {report['min_n']}; "
+                 f"учитываются заборы 1–{MAX_DRAW_INCLUDED}. "
+                 f"Интерпретация S/I/R выполнена лабораторной системой (LIS).")
     return ' '.join(parts)
 
 
-# --------------------------------------------------------------------------- #
-#  СТРАНИЦА 1 — СВОДКА
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# СТРАНИЦА 1 — СВОДКА
+# ---------------------------------------------------------------------------
 def _kpi_card(fig, x, y, w, h, label, value, color, note=None):
     ax = fig.add_axes([x, y, w, h])
     ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis('off')
@@ -509,7 +610,9 @@ def _kpi_card(fig, x, y, w, h, label, value, color, note=None):
 def _page_summary(fig, report):
     _page_shell(fig, 'Сводка ключевых показателей',
                 f"Период анализа: {report['period']} · "
-                f"знаменатель n = S+I+R · порог n ≥ {report['min_n']}")
+                f"знаменатель n = S+I+R · порог n ≥ {report['min_n']} · "
+                f"заборы 1–{MAX_DRAW_INCLUDED} "
+                f"({MAX_DRAW_INCLUDED + 1}+ исключены)")
     k = report['kpi']
     cards = [
         ('Пациентов', k['Пациентов'], PRIMARY, 'уникальных историй болезни'),
@@ -558,9 +661,9 @@ def _page_summary(fig, report):
             transform=ax.transAxes)
 
 
-# --------------------------------------------------------------------------- #
-#  СТРАНИЦА 2 — СТРУКТУРА ПОСЕВОВ (без линий-выносок)
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# СТРАНИЦА 2 — СТРУКТУРА ПОСЕВОВ (без линий-выносок)
+# ---------------------------------------------------------------------------
 def _donut_with_key(fig, donut_rect, key_rect, series, palette,
                     min_inside_pct=7.0):
     """Кольцевая диаграмма + цветовой ключ-таблица.
@@ -608,9 +711,11 @@ def _donut_with_key(fig, donut_rect, key_rect, series, palette,
 
 
 def _page_materials(fig, report):
+    src = ('категории заданы пользователем' if report.get('materials_custom')
+           else 'категории по умолчанию')
     _page_shell(fig, 'Структура посевов',
-                'Категории биоматериала: доля внутри широких секторов, '
-                'точные значения — в таблице справа · ниже — топ-10 локализаций')
+                f'Категории биоматериала ({src}): доля внутри широких секторов, '
+                f'точные значения — в таблице справа · ниже — топ-10 локализаций')
     cats = report['categories']
     fig.text(0.035, 0.828, 'КАТЕГОРИИ МАТЕРИАЛА', fontsize=8.6,
              fontweight='bold', color=PRIMARY)
@@ -654,9 +759,9 @@ def _page_materials(fig, report):
                   color=PRIMARY, pad=10, loc='left')
 
 
-# --------------------------------------------------------------------------- #
-#  СТРАНИЦА 3 — МИКРООРГАНИЗМЫ
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# СТРАНИЦА 3 — МИКРООРГАНИЗМЫ
+# ---------------------------------------------------------------------------
 def _page_organisms(fig, report):
     _page_shell(fig, 'Выделенные микроорганизмы',
                 'Топ-15 по частоте · рядом: доля от всех изолятов и '
@@ -689,9 +794,9 @@ def _page_organisms(fig, report):
                   color=MUTED, labelpad=8)
 
 
-# --------------------------------------------------------------------------- #
-#  СТРАНИЦА 4 — АНТИБИОТИКИ
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# СТРАНИЦА 4 — АНТИБИОТИКИ
+# ---------------------------------------------------------------------------
 def _ab_panel(fig, rect, df, title, color, wrap=28, fs=8.2):
     recs = _records(df)
     left = _label_left([r['antibiotic'] for r in recs] or [''],
@@ -730,9 +835,9 @@ def _page_antibiotics(fig, report, min_n=0):
               'Наиболее эффективные (высокий S%)', ACCENT_DK)
 
 
-# --------------------------------------------------------------------------- #
-#  СТРАНИЦА 5 — РЕЗИСТЕНТНОСТЬ (R%, а не S%)
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# СТРАНИЦА 5 — РЕЗИСТЕНТНОСТЬ (R%, а не S%)
+# ---------------------------------------------------------------------------
 def _page_org_resistance(fig, report, min_n=0):
     eff = report.get('org_eff_min', max(min_n, 1))
     _page_shell(fig, 'Резистентность микроорганизмов',
@@ -749,7 +854,7 @@ def _page_org_resistance(fig, report, min_n=0):
     y = np.arange(len(recs))
     _track(ax, y, 100.0, 0.62)
     for yy, r in zip(y, recs):
-        v = float(r['R%'])                     # ← именно R%, страница о резистентности
+        v = float(r['R%'])                 # ← именно R%, страница о резистентности
         ax.barh(yy, v, color=_r_heat(v), height=0.62,
                 edgecolor='white', linewidth=0.8, zorder=3)
         _bar_value(ax, yy, v,
@@ -767,13 +872,14 @@ def _page_org_resistance(fig, report, min_n=0):
     ax.axvline(50, color=DANGER, linestyle=(0, (4, 3)), linewidth=1.1, alpha=0.6)
 
 
-# --------------------------------------------------------------------------- #
-#  СТРАНИЦА 6 — ДИНАМИКА
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# СТРАНИЦА 6 — ДИНАМИКА
+# ---------------------------------------------------------------------------
 def _page_trend(fig, report, min_n=0):
+    limit = max(min_n, CLSI_MIN_N)
     _page_shell(fig, 'Динамика показателей',
                 'Помесячно: доля проб с ростом и S% / I% / R% от определённых '
-                f'ответов (S+I+R) · * — месяц с n < {max(min_n, CLSI_MIN_N)}')
+                f'ответов (S+I+R) · * — месяц с n < {limit}')
     m = report['monthly']
     ax = fig.add_axes([0.075, 0.155, 0.885, 0.645])
     if m is None or m.empty:
@@ -795,8 +901,7 @@ def _page_trend(fig, report, min_n=0):
     if not drawn:
         _empty_note(ax, 'В данных нет определённых ответов S/I/R по месяцам')
         return
-    marks = [str(r['ym_str']) + ('*' if int(r.get('n', 0)) < max(min_n, CLSI_MIN_N)
-                                 else '')
+    marks = [str(r['ym_str']) + ('*' if int(r.get('n', 0)) < limit else '')
              for r in _records(m)]
     ax.set_xticks(x)
     ax.set_xticklabels(marks, fontsize=8, rotation=45, ha='right')
@@ -806,15 +911,14 @@ def _page_trend(fig, report, min_n=0):
     _clean_axes(ax, grid_axis='both')
     ax.set_ylabel('%', fontsize=9, color=MUTED)
     ax.text(0.0, -0.16,
-            _wrap_frac(f'* — число определений в месяце ниже '
-                       f'{max(min_n, CLSI_MIN_N)}: процент нестабилен (CLSI M39).',
-                       0.885, 7.8),
+            _wrap_frac(f'* — число определений в месяце ниже {limit}: '
+                       f'процент нестабилен (CLSI M39).', 0.885, 7.8),
             transform=ax.transAxes, fontsize=7.8, color=MUTED)
 
 
-# --------------------------------------------------------------------------- #
-#  СТРАНИЦА 7 — КЛИНИКИ (составная полоса S/I/R)
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# СТРАНИЦА 7 — КЛИНИКИ (составная полоса S/I/R)
+# ---------------------------------------------------------------------------
 def _page_clinics(fig, report, min_n=0):
     eff = report.get('org_eff_min', max(min_n, 1))
     _page_shell(fig, 'Сравнение клиник',
@@ -882,35 +986,63 @@ def _page_clinics(fig, report, min_n=0):
         y -= 0.17
 
 
-# --------------------------------------------------------------------------- #
-#  СТРАНИЦА 8 — МЕТОДИКА
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# СТРАНИЦА 8 — МЕТОДИКА (адаптивная вёрстка по числу блоков)
+# ---------------------------------------------------------------------------
 def _page_methodology(fig, report):
     _page_shell(fig, 'Методика расчёта и ограничения',
                 'Как читать цифры отчёта и что они не гарантируют')
     q = report['quality']
+    draws = report.get('draws', {})
+    excl_draws = int(draws.get('excluded_samples', 0) or 0)
+    excl_mats = report.get('excluded_materials') or []
+    custom = report.get('materials_custom')
+
+    mat_text = ('Распределение: пользовательское — задано в редакторе категорий '
+                'материалов на главном окне. ' if custom else
+                'Распределение: по умолчанию — девять групп, порядок проверок '
+                'задан в программе. ')
+    mat_text += ('Таксономия материалов — инженерное решение, а не стандарт '
+                 'EUCAST/CLSI. Материалы, помеченные как «не учитывать», '
+                 'исключены из всех расчётов')
+    mat_text += (f' ({len(excl_mats)} шт.: ' + ', '.join(excl_mats[:4])
+                 + ('…' if len(excl_mats) > 4 else '') + ').'
+                 if excl_mats else '.')
+
+    titre_text = ('Титр (КОЕ) в исходнике есть.' if q.get('Титр в исходнике') == 'есть'
+                  else 'Титр (КОЕ) в исходнике отсутствует, поэтому показатель '
+                       '«в диагностическом титре» не рассчитывается — вместо него '
+                       'используется «с антибиотикограммой».')
+
     blocks = [
         ('Знаменатель процентов', PRIMARY,
          'S% = S/(S+I+R)×100, I% и R% — аналогично. Ответы «НД» в знаменатель '
          'не входят: иначе препараты, которые почти не назначались, показывали бы '
-         'искусственно низкую чувствительность. Покрытие тестирования '
-         'контролируется отдельно (колонки «Всего изолятов» и «Охват%» в Excel).'),
+         'искусственно низкую чувствительность. Полнота тестирования контролируется '
+         'отдельно (колонки «Всего изолятов» и «Охват%» в Excel).'),
         ('Дедупликация изолятов', ACCENT_DK,
          f"Режим: {q.get('Дедупликация', 'по настройке загрузки')}. Для статистики "
-         "резистентности учитывается первый изолят вида на пациента "
-         "(WHONET / CLSI M39) — иначе один тяжёлый пациент с десятками повторных "
-         "посевов искажает картину отделения."),
+         f"резистентности учитывается первый изолят вида на пациента "
+         f"(WHONET / CLSI M39) — иначе один тяжёлый пациент с десятками повторных "
+         f"посевов искажает картину отделения."),
+        ('Заборы материала', PRIMARY,
+         f"Номер забора — порядковый номер пробы этого материала у пациента. "
+         f"Учитываются заборы 1–{MAX_DRAW_INCLUDED} поштучно; пробы с номером "
+         f"{MAX_DRAW_INCLUDED + 1}+ полностью исключены из всех расчётов "
+         f"(исключено проб: {excl_draws}). Ранжирование включает пробы без роста; "
+         f"пробы без даты получают номер после датированных."),
         ('Порог значимости', WARNING,
          f"Текущий порог: n ≥ {report['min_n']}; для рейтингов применяется "
          f"n ≥ {report.get('org_eff_min', max(report['min_n'], 1))}. Строки с меньшим "
-         f'числом определений исключаются. При n < {CLSI_MIN_N} процент '
-         'статистически нестабилен (CLSI M39) — такие месяцы на стр. 6 '
-         'помечены звёздочкой.'),
+         f"числом определений исключаются. При n < {CLSI_MIN_N} процент "
+         f"статистически нестабилен (CLSI M39) — такие месяцы на стр. 6 "
+         f"помечены звёздочкой."),
         ('Категория I по EUCAST', DANGER,
          'С 2019 года I означает «чувствительный при увеличенной экспозиции», '
          'а не «промежуточный». Складывать S+I и называть это чувствительностью '
          'при стандартном режиме дозирования некорректно, поэтому S% и I% '
          'показываются раздельно.'),
+        ('Категории материалов', ACCENT_DK, mat_text),
         ('Что отчёт НЕ проверяет', MUTED,
          'Программа агрегирует готовые буквы S/I/R из лабораторной системы и '
          'не перепроверяет интерпретацию МПК. Корректность букв зависит от '
@@ -921,40 +1053,55 @@ def _page_methodology(fig, report):
          f"Проб без роста: {q.get('Проб без роста', 0)}; токсин-тестов (не изоляты): "
          f"{q.get('Токсин-тестов', 0)}; препаратов без определений: "
          f"{q.get('Препаратов без определений', 0)}; записей в листе «Исключено»: "
-         f"{q.get('Записей в «Исключено»', 0)}. Титр (КОЕ) в исходнике отсутствует, "
-         'поэтому показатель «в диагностическом титре» не рассчитывается — '
-         'вместо него используется «с антибиотикограммой».'),
+         f"{q.get('Записей в «Исключено»', 0)}. " + titre_text),
     ]
-    y = 0.80
+
+    n = max(len(blocks), 1)
+    top, bottom = 0.815, 0.085
+    step = (top - bottom) / n
+    h = step * 0.94
+    fs = 8.6 if n <= 6 else (8.2 if n <= 7 else 8.0)
+    title_fs = 8.6 if n <= 6 else 8.2
+
+    y = top
     for title, color, text in blocks:
-        ax = fig.add_axes([0.045, y - 0.105, 0.92, 0.105])
+        ax = fig.add_axes([0.045, y - h, 0.92, h])
         ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis('off')
         ax.add_patch(Rectangle((0.0, 0.06), 0.006, 0.86, facecolor=color,
                                edgecolor='none', transform=ax.transAxes))
-        ax.text(0.018, 0.78, title.upper(), fontsize=8.6, fontweight='bold',
+        ax.text(0.018, 0.80, title.upper(), fontsize=title_fs, fontweight='bold',
                 color=color, va='center', transform=ax.transAxes)
-        ax.text(0.018, 0.36, _wrap_frac(text, 0.92 * 0.96, 8.6), fontsize=8.6,
-                color=INK, va='center', linespacing=1.4,
+        ax.text(0.018, 0.34, _wrap_frac(text, 0.92 * 0.96, fs), fontsize=fs,
+                color=INK, va='center', linespacing=1.35,
                 transform=ax.transAxes)
-        y -= 0.118
+        y -= step
 
 
 def _page_conclusions(fig, report):
     _page_methodology(fig, report)
 
 
-# --------------------------------------------------------------------------- #
-#  ГЛАВНАЯ ФУНКЦИЯ
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# ГЛАВНАЯ ФУНКЦИЯ
+# ---------------------------------------------------------------------------
 def generate_pdf_report(input_path, output_path, clinic=None, log_func=None,
                         min_n=None, dedup_mode=None, breakpoint_standard=None,
-                        preloaded=None):
+                        preloaded=None, custom_mapping=None):
+    """
+    Формирует PDF-отчёт.
+
+    custom_mapping : пользовательское распределение материалов
+                     {нормализованный материал: категория | EXCLUDED_MARKER}.
+                     Если данные переданы как preloaded, карта уже применена
+                     ядром и читается из data.attrs['custom_categories'].
+    """
     _setup_fonts()
     log = log_func or (lambda m: None)
     log("PDF: загрузка данных…")
 
     if preloaded is not None:
         _, _, data, antibiotics, ab_indices = preloaded
+        cmap = _custom_map(data, custom_mapping)
     else:
         from app_core import load_data
         kw = {}
@@ -962,12 +1109,22 @@ def generate_pdf_report(input_path, output_path, clinic=None, log_func=None,
             kw['dedup_mode'] = dedup_mode
         if breakpoint_standard:
             kw['breakpoint_standard'] = breakpoint_standard
+        if custom_mapping is not None:
+            kw['custom_mapping'] = custom_mapping
         try:
             _, _, data, antibiotics, ab_indices = load_data(
                 input_path, log_func=log, **kw)
         except TypeError:
-            _, _, data, antibiotics, ab_indices = load_data(
-                input_path, log_func=log)
+            # старое ядро: нет custom_mapping / breakpoint_standard
+            for k in ('custom_mapping', 'breakpoint_standard'):
+                kw.pop(k, None)
+            try:
+                _, _, data, antibiotics, ab_indices = load_data(
+                    input_path, log_func=log, **kw)
+            except TypeError:
+                _, _, data, antibiotics, ab_indices = load_data(
+                    input_path, log_func=log)
+        cmap = _custom_map(data, custom_mapping)
 
     if clinic and 'clinic' in data.columns:
         attrs = dict(getattr(data, 'attrs', {}) or {})
@@ -980,7 +1137,21 @@ def generate_pdf_report(input_path, output_path, clinic=None, log_func=None,
     thr = parse_min_significant(min_n, DEFAULT_MIN_SIGNIFICANT)
     log(f"PDF: расчёт агрегатов ({len(data)} строк, {len(antibiotics)} "
         f"антибиотиков, порог n≥{thr})…")
-    report = _compute_report_data(data, antibiotics, ab_indices, min_n=thr)
+    report = _compute_report_data(data, antibiotics, ab_indices, min_n=thr,
+                                  custom_mapping=cmap)
+
+    draws = report.get('draws', {})
+    if draws.get('excluded_samples'):
+        log(f"PDF: заборы {MAX_DRAW_INCLUDED + 1}+ исключены "
+            f"({draws['excluded_samples']} проб); учитываются "
+            f"1–{MAX_DRAW_INCLUDED} поштучно.")
+    if report.get('materials_custom'):
+        n_excl = len(report.get('excluded_materials') or [])
+        log(f"PDF: распределение материалов — пользовательское "
+            f"(исключено материалов: {n_excl}).")
+    else:
+        log("PDF: распределение материалов — по умолчанию.")
+
     if clinic:
         report['period'] += f" · клиника: {clinic}"
 
@@ -995,6 +1166,7 @@ def generate_pdf_report(input_path, output_path, clinic=None, log_func=None,
         ('Методика', lambda f, r: _page_methodology(f, r)),
     ]
     total = len(pages)
+
     dirname = os.path.dirname(os.path.abspath(output_path))
     if dirname:
         os.makedirs(dirname, exist_ok=True)

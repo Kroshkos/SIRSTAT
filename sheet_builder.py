@@ -69,7 +69,7 @@ except ImportError:                                    # pragma: no cover
     DEFAULT_DEDUP_MODE = 'patient_species'
     DEFAULT_BASIS = 'S'
     DEFAULT_MIN_SIGNIFICANT = 0
-    RESERVED_SHEETS = {'1', '2', '3', 'Сводка', 'Данные', 'RSI',
+    RESERVED_SHEETS = {'1', '2', '3', '4','Сводка', 'Данные', 'RSI',
                        'Исключено', 'Не тестировались', 'Проверки'}
 
     def sanitize_sheet_name(name, used=None):
@@ -858,7 +858,7 @@ class SheetBuilderDialog(ctk.CTkToplevel):
         box.pack(fill="x", padx=18, pady=10)
         ctk.CTkLabel(box, text="Конструктор дополнительных листов",
                      font=ctk.CTkFont(size=17, weight="bold")).pack(anchor="w")
-        ctk.CTkLabel(box, text="Первые 3 листа формируются всегда. Здесь добавляются "
+        ctk.CTkLabel(box, text="Первые 4 листа формируются всегда. Здесь добавляются "
                                "листы с любой группировкой, матрицы и сравнение клиник.",
                      font=ctk.CTkFont(size=12), text_color=HINT_COLOR).pack(anchor="w")
 
