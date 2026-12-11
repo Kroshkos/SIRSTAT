@@ -1,37 +1,41 @@
-# -*- coding: utf-8 -*-
-# =============================================================================
-# SIRSTAT — анализ антибиотикорезистентности и эпидемиологии посевов
-# Copyright (c) 2026 [Коршунов Константин Сергеевич / Kroshkos]
-# Все права защищены.
-#
-# Это программное обеспечение является интеллектуальной собственностью автора.
-# Использование регулируется Лицензионным соглашением SIRSTAT v1.0 (файл LICENSE).
-# Коммерческое использование ЗАПРЕЩЕНО без письменного разрешения автора.
-# По вопросам лицензирования: liot_public@mail.ru
-# =============================================================================
+# coding: utf-8
 """
+=============================================================================
+SIRSTAT — анализ антибиотикорезистентности и эпидемиологии посевов
+Copyright (c) 2026 [Коршунов Константин Сергеевич / Kroshkos]
+Все права защищены.
+Это программное обеспечение является интеллектуальной собственностью автора.
+Использование регулируется Лицензионным соглашением SIRSTAT v1.0 (файл LICENSE).
+Коммерческое использование ЗАПРЕЩЕНО без письменного разрешения автора.
+По вопросам лицензирования: liot_public@mail.ru
+=============================================================================
+
 1.py — графический интерфейс SIRSTAT.
 
-Что исправлено относительно исходной версии:
-  • Потокобезопасность: из фоновых потоков не вызывается ни один метод Tk.
-  • Единый busy-guard: Excel и PDF не могут выполняться одновременно.
-  • Файл читается ОДИН раз; результат передаётся в пайплайны как preloaded.
-  • Смена дедупликации / окна дней / категорий инвалидирует кэш.
-  • Порог значимости пробрасывается и в PDF.
-  • Кнопка «Инструкция» слева от переключателя темы (help_window.py).
+Принципы, сохранённые во всех версиях:
+• Потокобезопасность: из фоновых потоков не вызывается ни один метод Tk.
+• Единый busy-guard: Excel и PDF не могут выполняться одновременно.
+• Файл читается ОДИН раз; результат передаётся в пайплайны как preloaded.
+• Смена дедупликации / окна дней / категорий инвалидирует кэш.
+• Кнопка «Инструкция» слева от переключателя темы (help_window.py).
 
 Изменения v11:
-  1. Базовых листов четыре (добавлен лист «4» — АБГ по локализациям).
-  2. Заборы 1–5 поштучно; пробы 6+ отсекаются ядром при загрузке.
-  3. Кнопка «Распределение материалов по категориям» (category_editor.py).
+Базовых листов четыре (добавлен лист «4» — АБГ по локализациям).
+Заборы 1–5 поштучно; пробы 6+ отсекаются ядром при загрузке.
+Кнопка «Распределение материалов по категориям» (category_editor.py).
 
-Изменения v12 (исправление компоновки):
-  • Режим «Сравнение клиник» больше НЕ разворачивает списки антибиотиков и
-    клиник внутри главного окна — из-за этого блоки настроек, кнопок и журнал
-    обработки уходили за пределы экрана. Все настройки сравнения вынесены в
-    модальное окно compare_editor.py (по образцу редактора категорий).
-    На главном окне остаётся компактная строка: кнопка + живая сводка.
-  • Высота окна фиксирована; костыль с растягиванием до 1120 px удалён.
+Изменения v12:
+Настройки сравнения клиник вынесены в модальное окно compare_editor.py.
+Высота окна фиксирована; списки больше не выталкивают нижние блоки.
+
+Изменения v14 (новый PDF):
+• Кнопка «PDF-отчёт» открывает модальное окно pdf_settings.py: выбор клиники,
+  обязательное число пациентов на лечении, уровень детализации, заборы 1–5,
+  формат ячейки, топ-N микроорганизмов, порог изолятов, слияние препаратов,
+  формат страницы A3/A4, путь сохранения, пресеты.
+• В окне показывается точный состав будущего отчёта (страницы, локализации).
+• Поддержан пакетный режим: файл на клинику или один PDF с разделами.
+• Дедупликация к PDF больше не применяется; порог n≥ к PDF не применяется.
 """
 from __future__ import annotations
 
@@ -90,7 +94,7 @@ try:
     from app_core import MAX_DRAW_INCLUDED, EXCLUDED_MARKER
 except ImportError:                                    # pragma: no cover
     MAX_DRAW_INCLUDED = 5
-    EXCLUDED_MARKER = '__EXCLUDED__'
+    EXCLUDED_MARKER = 'EXCLUDED'
 
 # --- модальные редакторы ------------------------------------------------------
 try:
@@ -102,6 +106,17 @@ try:
     from compare_editor import open_compare_editor
 except ImportError:                                    # pragma: no cover
     open_compare_editor = None
+
+# --- новый PDF (v14): окно настройки и расчёт состава отчёта ------------------
+try:
+    from pdf_settings import open_pdf_settings
+except ImportError:                                    # pragma: no cover
+    open_pdf_settings = None
+
+try:
+    from pdf_report import preview as pdf_preview
+except ImportError:                                    # pragma: no cover
+    pdf_preview = None
 
 
 ctk.set_appearance_mode("dark")
@@ -147,11 +162,11 @@ def _materials_from_data(data) -> list:
     """Уникальные материалы (локации) из загруженного файла."""
     if data is None or 'material_raw' not in getattr(data, 'columns', []):
         return []
-    vals = (data['material_raw'].dropna().astype(str).str.strip())
+    vals = data['material_raw'].dropna().astype(str).str.strip()
     return sorted({v for v in vals if v}, key=str.lower)
 
 
-def _mapping_fingerprint(mapping) -> tuple | None:
+def _mapping_fingerprint(mapping):
     """Стабильный отпечаток пользовательского распределения (для ключа кэша)."""
     if not mapping:
         return None
@@ -184,6 +199,10 @@ class App(ctk.CTk):
         self._compare_spec: dict | None = None
         self._builder_dlg = None
         self._closing = False
+
+        # ---- состояние нового PDF (v14) ----
+        self._pdf_last_settings: dict | None = None   # для кнопки «Как в прошлый раз»
+        self._pdf_treated: int | None = None          # последнее введённое число
 
         self._dedup_labels = dict(DEDUP_MODES)
         self._dedup_keys = {v: k for k, v in DEDUP_MODES.items()}
@@ -218,7 +237,8 @@ class App(ctk.CTk):
         theme_box.pack(side="right", padx=24)
         ctk.CTkLabel(theme_box, text="Тема:", font=ctk.CTkFont(size=13)).pack(
             side="left", padx=(0, 8))
-        self.theme_menu = ctk.CTkOptionMenu(theme_box, values=["System", "Dark", "Light"],
+        self.theme_menu = ctk.CTkOptionMenu(theme_box,
+                                            values=["System", "Dark", "Light"],
                                             width=110, command=self._change_theme)
         self.theme_menu.pack(side="right")
         self.theme_menu.set("Dark")
@@ -261,6 +281,10 @@ class App(ctk.CTk):
         except Exception as e:                          # noqa: BLE001
             self.log(f"Инструкция недоступна: {e}")
 
+        if open_pdf_settings is None or pdf_preview is None:
+            self.log("ВНИМАНИЕ: новый PDF недоступен — нужны pdf_settings.py "
+                     "и pdf_report.py рядом с 1.py.")
+
     # ------------------------------------------------------------------ #
     def _build_files(self, body):
         card = ctk.CTkFrame(body)
@@ -298,8 +322,10 @@ class App(ctk.CTk):
         top = ctk.CTkFrame(cinner, fg_color="transparent")
         top.grid(row=0, column=0, sticky="ew")
         ctk.CTkLabel(top, text="Клиника / режим:",
-                     font=ctk.CTkFont(size=13, weight="bold")).pack(side="left", padx=(0, 8))
-        self.clinic_menu = ctk.CTkOptionMenu(top, values=[ALL_CLINICS_LABEL], width=300,
+                     font=ctk.CTkFont(size=13, weight="bold")).pack(
+            side="left", padx=(0, 8))
+        self.clinic_menu = ctk.CTkOptionMenu(top, values=[ALL_CLINICS_LABEL],
+                                             width=300,
                                              command=self._on_clinic_mode_changed)
         self.clinic_menu.pack(side="left")
         self.clinic_menu.set(ALL_CLINICS_LABEL)
@@ -308,8 +334,6 @@ class App(ctk.CTk):
         self.scan_info.pack(side="left", padx=14)
 
         # ---- компактная строка режима «Сравнение клиник» ----
-        # Настройки вынесены в модальное окно: списки антибиотиков и клиник
-        # больше не растягивают главное окно и не выталкивают нижние блоки.
         self.compare_bar = ctk.CTkFrame(cinner, fg_color=("gray80", "gray25"),
                                         corner_radius=8)
         self.compare_bar.grid(row=1, column=0, sticky="ew", pady=(10, 0))
@@ -344,14 +368,15 @@ class App(ctk.CTk):
                      text_color=HINT).grid(row=2, column=0, sticky="w")
 
         ctk.CTkLabel(opt, text="Дедупликация изолятов",
-                     font=ctk.CTkFont(size=12)).grid(row=0, column=1, padx=14, sticky="w")
-        self.dedup_menu = ctk.CTkOptionMenu(opt, values=list(self._dedup_labels.values()),
-                                            width=310,
-                                            command=lambda *_: self._on_load_params_changed())
+                     font=ctk.CTkFont(size=12)).grid(row=0, column=1, padx=14,
+                                                     sticky="w")
+        self.dedup_menu = ctk.CTkOptionMenu(
+            opt, values=list(self._dedup_labels.values()), width=310,
+            command=lambda *_: self._on_load_params_changed())
         self.dedup_menu.grid(row=1, column=1, padx=14, sticky="w")
-        self.dedup_menu.set(self._dedup_labels.get(DEFAULT_DEDUP_MODE,
-                                                   list(self._dedup_labels.values())[0]))
-        ctk.CTkLabel(opt, text="применяется к антибиотикограммам",
+        self.dedup_menu.set(self._dedup_labels.get(
+            DEFAULT_DEDUP_MODE, list(self._dedup_labels.values())[0]))
+        ctk.CTkLabel(opt, text="применяется к антибиотикограммам (не к PDF)",
                      font=ctk.CTkFont(size=11), text_color=HINT).grid(
             row=2, column=1, padx=14, sticky="w")
 
@@ -368,12 +393,12 @@ class App(ctk.CTk):
 
         ctk.CTkLabel(opt, text="База процентов", font=ctk.CTkFont(size=12)).grid(
             row=0, column=3, padx=14, sticky="w")
-        self.basis_menu = ctk.CTkOptionMenu(opt, values=list(self._basis_labels.values()),
-                                            width=380,
-                                            command=lambda *_: self._update_compare_summary())
+        self.basis_menu = ctk.CTkOptionMenu(
+            opt, values=list(self._basis_labels.values()), width=380,
+            command=lambda *_: self._update_compare_summary())
         self.basis_menu.grid(row=1, column=3, padx=14, sticky="w")
-        self.basis_menu.set(self._basis_labels.get(DEFAULT_BASIS,
-                                                   list(self._basis_labels.values())[0]))
+        self.basis_menu.set(self._basis_labels.get(
+            DEFAULT_BASIS, list(self._basis_labels.values())[0]))
         ctk.CTkLabel(opt, text=f"n < {CLSI_MIN_N}: процент нестабилен (CLSI M39)",
                      font=ctk.CTkFont(size=11), text_color=HINT).grid(
             row=2, column=3, padx=14, sticky="w")
@@ -382,8 +407,7 @@ class App(ctk.CTk):
         self.cat_btn = ctk.CTkButton(
             opt, text="📂 Распределение материалов по категориям",
             width=380, height=30, fg_color="transparent", border_width=1,
-            font=ctk.CTkFont(size=12),
-            command=self._open_category_editor)
+            font=ctk.CTkFont(size=12), command=self._open_category_editor)
         self.cat_btn.grid(row=3, column=3, padx=14, pady=(12, 0), sticky="w")
         self.cat_info = ctk.CTkLabel(opt, text="используется распределение по умолчанию",
                                      font=ctk.CTkFont(size=11), text_color=HINT,
@@ -394,7 +418,8 @@ class App(ctk.CTk):
         self.per_clinic_cb = ctk.CTkCheckBox(
             opt, text="Отдельный файл на каждую клинику (режим «Все клиники»)",
             variable=self.per_clinic_var, font=ctk.CTkFont(size=12))
-        self.per_clinic_cb.grid(row=5, column=0, columnspan=3, pady=(10, 0), sticky="w")
+        self.per_clinic_cb.grid(row=5, column=0, columnspan=3, pady=(10, 0),
+                                sticky="w")
 
     # ------------------------------------------------------------------ #
     def _build_actions(self, body):
@@ -422,8 +447,8 @@ class App(ctk.CTk):
                                      command=self.run_processing)
         self.run_btn.pack(side="right", padx=4)
 
-        self.pdf_btn = ctk.CTkButton(actions, text="📄 PDF-отчёт", width=140, height=40,
-                                     corner_radius=10,
+        self.pdf_btn = ctk.CTkButton(actions, text="📄 PDF-отчёт", width=140,
+                                     height=40, corner_radius=10,
                                      font=ctk.CTkFont(size=13, weight="bold"),
                                      fg_color=VIOLET, hover_color=VIOLET_HOVER,
                                      command=self.run_pdf)
@@ -472,7 +497,7 @@ class App(ctk.CTk):
             line = f"[{stamp}] ⛔ {msg}\n"
         elif any(k in msg for k in ("✅", "завершена", "сохранён", "Готово")):
             line = f"[{stamp}] ✅ {msg}\n"
-        elif msg.startswith("ВНИМАНИЕ"):
+        elif msg.startswith("ВНИМАНИЕ") or "ВНИМАНИЕ" in msg[:20]:
             line = f"[{stamp}] ⚠ {msg}\n"
         else:
             line = f"[{stamp}]  {msg}\n"
@@ -617,13 +642,11 @@ class App(ctk.CTk):
                 "Сначала выберите исходный файл — программе нужен список "
                 "материалов (локализаций) из выгрузки.", parent=self)
             return
-
         result = open_category_editor(self, self._materials_cache,
                                       self._custom_categories)
         if result is None:
             self.log("Распределение материалов: изменения отменены.")
             return
-
         if self._is_default_mapping(result):
             self._custom_categories = None
             self.log("Распределение материалов возвращено к значениям по умолчанию.")
@@ -633,7 +656,6 @@ class App(ctk.CTk):
             n_excl = sum(1 for v in result.values() if v == EXCLUDED_MARKER)
             self.log(f"Распределение материалов обновлено: категорий {len(cats)}, "
                      f"исключено материалов {n_excl}.")
-
         self._update_cat_info()
         self._preloaded = None
         self._cache_key = None
@@ -655,14 +677,13 @@ class App(ctk.CTk):
             dirname = os.path.dirname(filename)
             name, _ = os.path.splitext(os.path.basename(filename))
             stamp = datetime.now().strftime("%Y%m%d_%H%M")
-            self.output_file.set(os.path.join(dirname, f"{name}_обработанный_{stamp}.xlsx"))
-
+            self.output_file.set(os.path.join(dirname,
+                                              f"{name}_обработанный_{stamp}.xlsx"))
         if self._sheet_specs:
             self.log(f"Список антибиотиков меняется — спецификации конструктора "
                      f"сброшены ({len(self._sheet_specs)} шт.). Соберите листы заново.")
         self._sheet_specs = []
         self._update_builder_info()
-
         self._preloaded = None
         self._cache_key = None
         self._antibiotics_cache = []
@@ -670,7 +691,6 @@ class App(ctk.CTk):
         self._clinic_counts = {}
         self._materials_cache = []
         self._populate_clinics([], {})
-
         if self._custom_categories:
             self.log("Пользовательское распределение материалов сохранено "
                      "и будет применено к новому файлу.")
@@ -705,30 +725,25 @@ class App(ctk.CTk):
             kw = _filter_kwargs(load_data, params)
             preloaded = load_data(path, log_func=None, **kw)
             df_main, ab_data, data, antibiotics, ab_indices = preloaded
-
             clinics = _clinics_from_data(data)
             materials = _materials_from_data(data)
             counts = count_rows_by_clinic(data)
-            n_samples = int(data['sample_id'].nunique()) if 'sample_id' in data.columns \
-                else len(data)
+            n_samples = (int(data['sample_id'].nunique())
+                         if 'sample_id' in data.columns else len(data))
             n_iso = int(data['is_positive'].sum())
-            n_neg = int(data['record_type'].eq('no_growth').sum()) \
-                if 'record_type' in data.columns else 0
+            n_neg = (int(data['record_type'].eq('no_growth').sum())
+                     if 'record_type' in data.columns else 0)
             n_pat = int(data['patient_id'].nunique())
-
             key = (path, os.path.getmtime(path), params['dedup_mode'],
                    params['dedup_days'],
                    _mapping_fingerprint(params.get('custom_mapping')))
-
             self._q.put(("scan", token, dict(
                 preloaded=preloaded, clinics=clinics, antibiotics=list(antibiotics),
                 materials=materials, counts=counts, key=key)))
-
             self.log(f"Файл прочитан за {time.time() - t0:.1f} с: проб {n_samples}, "
                      f"изолятов {n_iso}, без роста {n_neg}, пациентов {n_pat}, "
                      f"антибиотиков {len(antibiotics)}, клиник {len(clinics)}, "
                      f"материалов {len(materials)}.")
-
             meta = (getattr(data, 'attrs', {}) or {}).get('meta', {})
             n_excl_draw = int(meta.get('excluded_draw_samples', 0) or 0)
             if n_excl_draw:
@@ -736,13 +751,16 @@ class App(ctk.CTk):
                          f"(учитываются заборы 1–{MAX_DRAW_INCLUDED} поштучно).")
             excl_mats = meta.get('excluded_materials') or []
             if excl_mats:
-                self.log(f"Материалы исключены по настройке пользователя: "
-                         f"{', '.join(map(str, excl_mats))}.")
-
+                self.log("Материалы исключены по настройке пользователя: "
+                         + ", ".join(map(str, excl_mats)) + ".")
             untested = (getattr(data, 'attrs', {}) or {}).get('untested')
             if untested is not None and len(untested):
                 self.log(f"Препаратов без определений: {len(untested)} — "
                          f"лист «Не тестировались».")
+            if str(meta.get('patient_key', '')).startswith('номер строки'):
+                self.log("ВНИМАНИЕ: идентификатор пациента не найден — каждый isolate "
+                         "считается отдельным пациентом; карточка «пациентов» в PDF "
+                         "будет недостоверной.")
         except Exception as e:                            # noqa: BLE001
             self._q.put(("scan", token, dict(error=f"{type(e).__name__}: {e}")))
             self.log(f"ОШИБКА чтения файла: {type(e).__name__}: {e}")
@@ -766,7 +784,6 @@ class App(ctk.CTk):
             messagebox.showerror("Не удалось прочитать файл", payload["error"],
                                  parent=self)
             return
-
         self._preloaded = payload["preloaded"]
         self._cache_key = payload["key"]
         self._antibiotics_cache = payload["antibiotics"]
@@ -812,9 +829,6 @@ class App(ctk.CTk):
             self.per_clinic_cb.configure(state="normal")
             self._update_builder_info()
         self._update_compare_summary()
-
-        # при явном выборе режима сразу открываем настройки —
-        # окно фиксированной высоты, нижние блоки не смещаются
         if compare and auto_open and not self._closing:
             self.after(120, self._open_compare_editor)
 
@@ -862,7 +876,7 @@ class App(ctk.CTk):
         n_all = len(self._antibiotics_cache)
         if not self._antibiotics_cache and not self._clinics_cache:
             self.cmp_summary.configure(
-                text="Выберите исходный файл — سپس настройте сравнение.",
+                text="Выберите исходный файл — затем настройте сравнение.",
                 text_color=HINT)
             return
         if len(self._clinics_cache) < 2:
@@ -870,7 +884,6 @@ class App(ctk.CTk):
                 text="⛔ В файле меньше двух клиник — сравнение невозможно.",
                 text_color=DANGER)
             return
-
         spec = self._build_compare_spec()
         cl = spec["clinics"]
         if len(cl) < 2:
@@ -878,9 +891,9 @@ class App(ctk.CTk):
                 text="⚠ Отметьте минимум две клиники в «Настройках сравнения».",
                 text_color=WARN)
             return
-
         n_ab = len(spec["antibiotics"])
-        ab_txt = f"препараты: все ({n_all})" if not n_ab else f"препараты: {n_ab} из {n_all}"
+        ab_txt = (f"препараты: все ({n_all})" if not n_ab
+                  else f"препараты: {n_ab} из {n_all}")
         cl_txt = f"клиники: {len(cl)} из {len(self._clinics_cache)}"
         by_txt = " × ".join("микроорганизм" if k == "organism" else "материал"
                             for k in spec["compare_by"])
@@ -917,7 +930,6 @@ class App(ctk.CTk):
                 "Режим сравнения недоступен — используйте «Все клиники».",
                 parent=self)
             return
-
         result = open_compare_editor(
             self, self._antibiotics_cache, self._clinics_cache,
             counts=self._clinic_counts,
@@ -929,16 +941,12 @@ class App(ctk.CTk):
             self.log("Настройки сравнения: изменения отменены.")
             self._update_compare_summary()
             return
-
         self._compare_spec = dict(result)
         self._update_compare_summary()
         self.log(f"Сравнение настроено: клиник {len(result['clinics'])}, "
                  f"препаратов {len(result['antibiotics']) or 'все'}, "
                  f"разрез {' × '.join(result['compare_by'])}, "
                  f"порог n ≥ {result['min_n']}, база {result['basis']}.")
-
-        # дедупликация влияет на загрузку файла — синхронизируем главное окно,
-        # чтобы кэш и расчёт не разошлись
         new_dedup = result.get("dedup")
         if new_dedup in self._dedup_labels and new_dedup != self.current_dedup_mode():
             self.dedup_menu.set(self._dedup_labels[new_dedup])
@@ -969,7 +977,6 @@ class App(ctk.CTk):
             params = inspect.signature(SheetBuilderDialog.__init__).parameters
         except (TypeError, ValueError):
             params = {}
-
         if "antibiotics_getter" in params:
             kw = dict(antibiotics_getter=lambda: self._antibiotics_cache,
                       clinics_getter=lambda: self._clinics_cache)
@@ -1011,14 +1018,12 @@ class App(ctk.CTk):
         if not output_path:
             self._error("Укажите имя результирующего файла.")
             return
-
         styled = bool(self.styled_var.get())
         params = self._load_params()
         compare_mode = self._is_compare_mode()
         mode_txt = self.clinic_menu.get()
         per_clinic = bool(self.per_clinic_var.get()) and mode_txt == ALL_CLINICS_LABEL
         specs = [] if compare_mode else list(self._sheet_specs)
-
         spec = None
         if compare_mode:
             if len(self._clinics_cache) < 2:
@@ -1034,7 +1039,6 @@ class App(ctk.CTk):
         else:
             min_n = self.current_min_n()
             basis = self.current_basis()
-
         preloaded = self._preloaded_for_run()
 
         self._clear_log()
@@ -1053,7 +1057,6 @@ class App(ctk.CTk):
             self.log("Распределение материалов: по умолчанию.")
         self.log("Порог значимости: "
                  + (f"n ≥ {min_n}." if min_n else "не применяется (0)."))
-
         if compare_mode:
             self.log(f"Режим: {COMPARE_CLINICS_LABEL}. Лист «{spec['name']}». "
                      f"Клиники: {', '.join(spec['clinics'])}. "
@@ -1069,10 +1072,8 @@ class App(ctk.CTk):
             if specs:
                 self.log(f"План: 4 базовых листа + {len(specs)} из конструктора: "
                          + ", ".join(s.get('name', '?') for s in specs))
-
         if preloaded is None and not per_clinic:
             self.log("Кэш не подходит к текущим параметрам — файл будет прочитан заново.")
-
         self._run_bg(lambda: self._excel_worker(
             input_path, output_path, styled, specs, mode_txt,
             compare_mode, spec, min_n, params, basis, per_clinic, preloaded),
@@ -1082,7 +1083,6 @@ class App(ctk.CTk):
                       compare_mode, compare_spec, min_n, params, basis,
                       per_clinic, preloaded):
         custom_mapping = params.get('custom_mapping')
-
         if compare_mode:
             kw = _filter_kwargs(run_clinic_comparison,
                                 dict(preloaded=preloaded,
@@ -1094,21 +1094,20 @@ class App(ctk.CTk):
                                           global_min_n=min_n, **kw)
             self.log(f"Результат сохранён: {output_path} "
                      f"(листы: {', '.join(built.keys())})")
-
         elif per_clinic:
             kw = _filter_kwargs(run_pipeline_multi_clinic,
                                 dict(params, basis=basis,
                                      custom_mapping=custom_mapping))
-            results = run_pipeline_multi_clinic(input_path, output_path, styled=styled,
-                                                log_func=self.log, extra_sheets=specs,
+            results = run_pipeline_multi_clinic(input_path, output_path,
+                                                styled=styled, log_func=self.log,
+                                                extra_sheets=specs,
                                                 global_min_n=min_n, **kw)
             listing = "; ".join(f"{cl}: {os.path.basename(p)}"
                                 for cl, p in results.items())
             self.log(f"Создано файлов: {len(results)} — {listing}")
-
         else:
-            clinic = None if mode_txt in (ALL_CLINICS_LABEL, DEFAULT_CLINIC_LABEL) \
-                else mode_txt
+            clinic = (None if mode_txt in (ALL_CLINICS_LABEL, DEFAULT_CLINIC_LABEL)
+                      else mode_txt)
             kw = _filter_kwargs(run_pipeline,
                                 dict(params, basis=basis, preloaded=preloaded,
                                      custom_mapping=custom_mapping))
@@ -1121,7 +1120,7 @@ class App(ctk.CTk):
                          f"Откройте лист «Проверки».")
 
     # ------------------------------------------------------------------ #
-    #  PDF (тот же busy-guard, что и у Excel)
+    #  PDF v14 (тот же busy-guard, что и у Excel)
     # ------------------------------------------------------------------ #
     def run_pdf(self):
         if self._busy:
@@ -1132,38 +1131,101 @@ class App(ctk.CTk):
         if not input_path or not os.path.isfile(input_path):
             self._error("Сначала выберите исходный файл.")
             return
+        if open_pdf_settings is None or pdf_preview is None:
+            messagebox.showerror(
+                "Модуль не найден",
+                "Для нового PDF-отчёта нужны файлы pdf_settings.py и pdf_report.py.\n"
+                "Положите их рядом с 1.py и перезапустите программу.",
+                parent=self)
+            return
+        preloaded = self._preloaded_for_run()
+        if preloaded is None:
+            self.log("PDF: файл ещё не прочитан (или параметры изменились) — "
+                     "запущено чтение. Повторите нажатие после его завершения.")
+            messagebox.showinfo(
+                "Чтение файла",
+                "Дождитесь сообщения «Файл прочитан…» в журнале "
+                "и нажмите «PDF-отчёт» снова.", parent=self)
+            self._start_scan()
+            return
 
-        dirname = os.path.dirname(input_path)
+        data, antibiotics = preloaded[2], preloaded[3]
+        cmap = self._custom_categories
         basename = os.path.splitext(os.path.basename(input_path))[0]
         stamp = datetime.now().strftime("%Y%m%d_%H%M")
-        output_path = os.path.join(dirname, f"{basename}_отчёт_{stamp}.pdf")
+        default_path = os.path.join(os.path.dirname(input_path),
+                                    f"{basename}_отчёт_{stamp}.pdf")
 
-        mode = self.clinic_menu.get()
-        clinic = None if mode in (ALL_CLINICS_LABEL, COMPARE_CLINICS_LABEL,
-                                  DEFAULT_CLINIC_LABEL) else mode
-        min_n = self.current_min_n()
-        params = self._load_params()
-        preloaded = self._preloaded_for_run()
+        def _preview(opts):
+            return pdf_preview(data, antibiotics, options=opts,
+                               custom_mapping=cmap, clinic=opts.get('clinic'))
 
-        self.log(f"Запуск генерации PDF-отчёта (порог n ≥ {min_n}; "
-                 f"заборы 1–{MAX_DRAW_INCLUDED}, {MAX_DRAW_INCLUDED + 1}+ исключены)…")
-        if mode == COMPARE_CLINICS_LABEL:
-            self.log("PDF строится по общей выборке: сравнение клиник — только в Excel.")
+        settings = open_pdf_settings(
+            self, clinics=list(self._clinics_cache), preview_getter=_preview,
+            last_settings=self._pdf_last_settings, default_path=default_path,
+            treated_default=self._pdf_treated)
+        if settings is None:
+            self.log("PDF: настройка отчёта отменена пользователем.")
+            return
+
+        settings = dict(settings)
+        self._pdf_last_settings = {k: v for k, v in settings.items()
+                                   if k not in ('treated_patients', 'treated_by_clinic')}
+        if settings.get('treated_patients'):
+            self._pdf_treated = int(settings['treated_patients'])
+
+        output_path = settings.pop('output_path')
+        open_after = bool(settings.pop('open_after', False))
+        treated = settings.pop('treated_patients', None)
+
+        self.log(f"PDF: {settings.get('page_format', 'A3')} альбомный · детализация "
+                 f"{settings.get('detail_level')} · заборы {settings.get('draws_mode')} · "
+                 f"слияние препаратов "
+                 f"{'вкл' if settings.get('merge_ab') else 'выкл'} · "
+                 f"режим {settings.get('batch_mode')}.")
+        self.log(f"PDF: дедупликация отключена; заборы 1–{MAX_DRAW_INCLUDED}, "
+                 f"{MAX_DRAW_INCLUDED + 1}+ исключены; порог n≥ не применяется.")
         if self._custom_categories:
             self.log("PDF: применяется пользовательское распределение материалов.")
-        self._run_bg(lambda: self._pdf_worker(input_path, output_path, clinic,
-                                              min_n, params, preloaded),
+        self._run_bg(lambda: self._pdf_worker(input_path, output_path, settings,
+                                              preloaded, treated, open_after),
                      "Формирование PDF…")
 
-    def _pdf_worker(self, input_path, output_path, clinic, min_n, params, preloaded):
-        kw = _filter_kwargs(core_run_pdf_report,
-                            dict(min_n=min_n,
-                                 dedup_mode=params['dedup_mode'],
-                                 custom_mapping=params.get('custom_mapping'),
-                                 preloaded=preloaded))
-        core_run_pdf_report(input_path, output_path, clinic=clinic,
-                            log_func=self.log, **kw)
-        self.log(f"PDF-отчёт сохранён: {output_path}")
+    def _pdf_worker(self, input_path, output_path, settings, preloaded,
+                    treated, open_after):
+        params = self._load_params()
+        wanted = dict(dedup_mode=params['dedup_mode'],
+                      custom_mapping=params.get('custom_mapping'),
+                      preloaded=preloaded,
+                      treated_patients=treated,
+                      options=settings)
+        kw = _filter_kwargs(core_run_pdf_report, wanted)
+        missing = [k for k in ('treated_patients', 'options') if k not in kw]
+        if missing:
+            self.log("ВНИМАНИЕ: app_core.py устарел — не принимает "
+                     + ", ".join(missing)
+                     + ". Обновите app_core.py, иначе PDF будет старого формата.")
+        made = core_run_pdf_report(input_path, output_path,
+                                   clinic=settings.get('clinic'),
+                                   log_func=self.log, **kw)
+        made = list(made) if isinstance(made, (list, tuple)) else [made]
+        self.log(f"PDF-отчётов создано: {len(made)}")
+        for p in made:
+            self.log(f"PDF-отчёт сохранён: {p}")
+        if open_after and made:
+            self._ui(lambda: self._open_file(made[0]))
+
+    def _open_file(self, path):
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)                        # noqa: S606
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+            self.log(f"Открыт файл: {os.path.basename(path)}")
+        except Exception as e:                            # noqa: BLE001
+            self.log(f"Не удалось открыть PDF: {e}")
 
     # ------------------------------------------------------------------ #
     #  Прочее

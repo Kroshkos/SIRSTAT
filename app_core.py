@@ -808,6 +808,8 @@ def assign_order(df):
     """
     Номер забора материала у пациента. Бакеты 1-й…5-й поштучно;
     заборы 6+ помечаются draw_excluded=True и отсекаются в load_data.
+    
+    ИСПРАВЛЕНИЕ v14.1: последовательные номера без пропусков.
     """
     out = df.copy()
     if 'sample_id' not in out.columns:
@@ -816,21 +818,29 @@ def assign_order(df):
         out['draw_bucket'] = '1-й'
         out['draw_excluded'] = False
         return out
+    
     s = out[['sample_id', 'patient_id', 'material_raw', 'date']].drop_duplicates('sample_id').copy()
     d = pd.to_datetime(s['date'], errors='coerce')
     keys = [s['patient_id'], s['material_raw']]
-    r = d.groupby(keys).rank(method='dense')
-    last = r.groupby(keys).transform('max')
-    r = r.fillna(last.fillna(0) + 1)
-    s['draw_no'] = pd.to_numeric(r, errors='coerce').fillna(1).astype('int64')
-    out['draw_no'] = pd.to_numeric(out['sample_id'].map(s.set_index('sample_id')['draw_no']),
+    
+    # Сортируем по дате, NaT в конец
+    s['_sort_key'] = d.fillna(pd.Timestamp.max)
+    s = s.sort_values(['patient_id', 'material_raw', '_sort_key'])
+    
+    # Присваиваем последовательные номера без пропусков
+    s['draw_no'] = s.groupby(keys).cumcount() + 1
+    s = s.drop(columns='_sort_key')
+    
+    # Возвращаем в исходный порядок
+    s = s.set_index('sample_id')
+    
+    out['draw_no'] = pd.to_numeric(out['sample_id'].map(s['draw_no']),
                                    errors='coerce').fillna(1).astype('int64')
     out['order'] = out['draw_no']
     out['draw_bucket'] = out['draw_no'].map(
         lambda k: f'{k}-й' if k <= MAX_DRAW_INCLUDED else DRAW_EXCLUDED_LABEL)
     out['draw_excluded'] = out['draw_no'] > MAX_DRAW_INCLUDED
     return out
-
 
 assign_draws = assign_order
 
@@ -3689,7 +3699,22 @@ def _pdf_fallback(input_path, output_path, clinic=None, log_func=None,
 
 def run_pdf_report(input_path, output_path, clinic=None, log_func=None,
                    min_n=None, dedup_mode=None, breakpoint_standard=None,
-                   preloaded=None, custom_mapping=None):
+                   preloaded=None, custom_mapping=None,
+                   treated_patients=None, options=None):
+    """
+    PDF-отчёт v14. Все настройки приходят из окна pdf_settings.py.
+
+    treated_patients : обязательное число пациентов, находящихся на лечении
+                       (для пакетного режима — options['treated_by_clinic']).
+    options          : словарь настроек отчёта (формат страницы, детализация,
+                       заборы 1–5, формат ячейки, топ-N, порог изолятов,
+                       слияние препаратов, сортировки, пакетный режим…).
+    min_n            : сохранён для совместимости, к новому PDF не применяется.
+    dedup_mode       : влияет только на загрузку файла; в отчёте дедупликация
+                       отключена полностью.
+
+    Возвращает СПИСОК созданных файлов (в пакетном режиме их несколько).
+    """
     # Пользовательская карта категорий применяется на этапе загрузки;
     # pdf_report читает колонку 'category' из уже загруженных данных.
     if preloaded is None and custom_mapping is not None:
@@ -3700,10 +3725,15 @@ def run_pdf_report(input_path, output_path, clinic=None, log_func=None,
     try:
         from pdf_report import generate_pdf_report
     except ImportError:
+        if treated_patients is not None or options:
+            raise RuntimeError(
+                'Для нового PDF-отчёта нужен модуль pdf_report.py — '
+                'положите его рядом с app_core.py.')
         return _pdf_fallback(input_path, output_path, clinic=clinic,
                              log_func=log_func, custom_mapping=custom_mapping)
     return generate_pdf_report(input_path, output_path, clinic=clinic,
                                log_func=log_func, min_n=min_n,
                                dedup_mode=dedup_mode,
                                breakpoint_standard=breakpoint_standard,
-                               preloaded=preloaded)
+                               preloaded=preloaded, custom_mapping=custom_mapping,
+                               treated_patients=treated_patients, options=options)
